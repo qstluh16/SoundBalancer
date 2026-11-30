@@ -1,0 +1,1453 @@
+﻿// Engine/settings/DSP tests: the real AudioEngine driven by a fake clock, fake sessions and fake meters
+// (ported from the Python test suite). Nothing here touches real audio; settings go to a test registry key.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Microsoft.Win32;
+
+namespace SoundBalancer.Tests
+{
+    class TestFailed : Exception { public TestFailed(string m) : base(m) { } }
+
+    static class A
+    {
+        public static void True(bool c, string what = "") { if (!c) throw new TestFailed("expected true " + what); }
+        public static void False(bool c, string what = "") { if (c) throw new TestFailed("expected false " + what); }
+        public static void Near(double actual, double expected, double delta, string what = "")
+        {
+            if (double.IsNaN(actual) || Math.Abs(actual - expected) > delta)
+                throw new TestFailed(string.Format("{0}: {1} is not within {2} of {3}", what, actual, delta, expected));
+        }
+        public static void Places(double actual, double expected, int places, string what = "")
+        {
+            if (Math.Round(actual - expected, places) != 0)
+                throw new TestFailed(string.Format("{0}: {1} != {2} to {3} places", what, actual, expected, places));
+        }
+        public static void Eq<T>(T actual, T expected, string what = "")
+        {
+            if (!Equals(actual, expected)) throw new TestFailed(string.Format("{0}: {1} != {2}", what, actual, expected));
+        }
+        public static void Less(double a, double b, string what = "") { if (!(a < b)) throw new TestFailed(string.Format("{0}: {1} !< {2}", what, a, b)); }
+        public static void Greater(double a, double b, string what = "") { if (!(a > b)) throw new TestFailed(string.Format("{0}: {1} !> {2}", what, a, b)); }
+    }
+
+    class FakeClock { public double T = 1000.0; }
+
+    class FakeVolume : IVolume
+    {
+        readonly FakeClock clock;
+        public double V;
+        public List<TimedValue> Log = new List<TimedValue>();
+        public int Reads;
+        public bool Broken;
+        /// <summary>The app has closed: like real Windows, a volume set now is accepted without an error but not
+        /// remembered, so the app opens next time at the volume it had when it closed.</summary>
+        public bool Expired;
+
+        public FakeVolume(FakeClock clock, double value)
+        {
+            this.clock = clock;
+            V = value;
+            Log.Add(new TimedValue(clock.T, value));
+        }
+
+        public float Get()
+        {
+            if (Broken) throw new InvalidOperationException("device invalidated");
+            Reads++;
+            return (float)V;
+        }
+
+        public void Set(float value)
+        {
+            if (Broken) throw new InvalidOperationException("device invalidated");
+            if (Expired) return;
+            V = value;
+            Log.Add(new TimedValue(clock.T, value));
+        }
+
+        public double GainDbAt(double t)
+        {
+            double value = Log[0].V;
+            foreach (var p in Log) { if (p.T <= t) value = p.V; else break; }
+            return value > 0 ? 20 * Math.Log10(value) : -120.0;
+        }
+    }
+
+    class FakeScanner : ISessionScanner
+    {
+        public List<SessionEntry> Sessions = new List<SessionEntry>();
+        public double? Own = 1.0;
+        public bool Throw;
+        public List<SessionEntry> Scan()
+        {
+            if (Throw) throw new System.Runtime.InteropServices.COMException("audio service restarting");
+            return Sessions.ToList();
+        }
+        public double? OwnVolume { get { return Own; } }
+        public string DefaultDevice { get { return null; } }
+    }
+
+    /// <summary>Post-fader meter: source level + applied volume, seen `lag` late, averaged over `window`,
+    /// scaled by this program's own mixer volume like the real capture.</summary>
+    class FakeMeter : ILevelSource, IDeepLevel
+    {
+        public double DeepLevelDb
+        {
+            get
+            {
+                if (SourceDb <= -60) return KWeightedMeter.DeepFloorDb;
+                double l = Raw();
+                return Math.Max(KWeightedMeter.DeepFloorDb, l);
+            }
+        }
+        readonly FakeClock clock;
+        readonly FakeVolume volume;
+        readonly FakeScanner scanner;
+        public double SourceDb, Lag, Window;
+
+        public FakeMeter(FakeClock clock, FakeVolume volume, double sourceDb, double lag, double window, FakeScanner scanner)
+        {
+            this.clock = clock; this.volume = volume; SourceDb = sourceDb; Lag = lag; Window = window; this.scanner = scanner;
+        }
+
+        public double LevelDb
+        {
+            get { return SourceDb <= -60 ? -60.0 : Math.Max(-60.0, Raw()); }
+        }
+
+        double Raw()
+        {
+            {
+                double end = clock.T - Lag;
+                double gain;
+                if (Window <= 0) gain = volume.GainDbAt(end);
+                else
+                {
+                    int steps = 20;
+                    double power = 0;
+                    for (int i = 0; i < steps; i++) power += Math.Pow(10, volume.GainDbAt(end - Window * (i + 0.5) / steps) / 10);
+                    gain = 10 * Math.Log10(power / steps);
+                }
+                double own = scanner != null && scanner.Own.HasValue && scanner.Own.Value > 0 ? scanner.Own.Value : 1.0;
+                return SourceDb + gain + 20 * Math.Log10(own);
+            }
+        }
+        public bool Alive { get { return true; } }
+        public bool IsProcess { get { return true; } }
+        public void Stop() { }
+    }
+
+    class FakeTrigger : ILevelSource
+    {
+        public double Level;
+        public bool Throw;
+        public FakeTrigger(double level = -60.0) { Level = level; }
+        public double LevelDb { get { if (Throw) throw new InvalidOperationException("capture died"); return Level; } }
+        public bool Alive { get { return true; } }
+        public bool IsProcess { get { return false; } }
+        public void Stop() { }
+    }
+
+    class FakeMaster : IMasterVolume
+    {
+        public double Db = -20.0;
+        public List<double> Log = new List<double>();
+        public string DeviceId { get { return "dev"; } }
+        public double MinDb { get { return -96.0; } }
+        public double MaxDb { get { return 0.0; } }
+        public double GetDb() { return Db; }
+        public void SetDb(double value) { Db = Math.Max(MinDb, Math.Min(MaxDb, value)); Log.Add(Db); }
+    }
+
+    class Harness : AudioEngine
+    {
+        public const string TestKey = @"Software\SoundBalancerCsUnitTest";
+        public readonly FakeClock ClockF = new FakeClock();
+        readonly List<KeyValuePair<double, Action>> jobs = new List<KeyValuePair<double, Action>>();
+        public FakeScanner Scanner = new FakeScanner();
+        public Dictionary<int, KeyValuePair<string, ILevelSource>> Meters = new Dictionary<int, KeyValuePair<string, ILevelSource>>();
+        public List<TriggerTarget> Triggers = new List<TriggerTarget>();
+        public List<string> Statuses = new List<string>();
+        public int Saves;
+        public FakeMaster FakeMasterVol = new FakeMaster();
+        public bool FreezeFamily;
+
+        public Harness(Action<Settings> setup = null, bool wipe = true)
+        {
+            if (wipe) Wipe();
+            var s = Config.Sanitize(null);
+            s.DefaultTarget.ActiveOn = false;
+            s.DefaultTarget.AgcOn = false;
+            if (setup != null) setup(s);
+            InitEngine(s, TestKey);
+            FixedLatencyS = 0.0;
+            MeterWindowS = 0.0;
+            scanner = Scanner;
+            Running = true;
+        }
+
+        public static void Wipe()
+        {
+            try { Registry.CurrentUser.DeleteSubKeyTree(TestKey, false); } catch { }
+        }
+
+        public override double Now() { return ClockF.T; }
+        public override IMasterVolume MasterFactory() { return FakeMasterVol; }
+        public override ISessionScanner GetScanner() { return Scanner; }
+        protected override object Schedule(int ms, Action action)
+        {
+            jobs.Add(new KeyValuePair<double, Action>(ClockF.T + ms / 1000.0, action));
+            return jobs.Count;
+        }
+        public override void SetStatus(string text) { Statuses.Add(text); }
+        public override void RequestSave() { Saves++; }
+        public override void SyncTriggerCaptures(double now) { TriggerTargets = Triggers.ToList(); }
+        public override void RefreshProtectedPids(double now) { }
+        public override void SyncSelfCaptures(HashSet<string> wanted)
+        {
+            SelfCaptures = Meters.Where(m => wanted.Contains(m.Value.Key)).ToDictionary(m => m.Key, m => m.Value);
+        }
+
+        public FakeVolume AddApp(string name, int pid, out FakeMeter meter, double volume = 1.0, double sourceDb = -30.0,
+                                 double lag = 0.0, double window = 0.0, string sid = null)
+        {
+            var vol = new FakeVolume(ClockF, volume);
+            meter = new FakeMeter(ClockF, vol, sourceDb, lag, window, Scanner);
+            Scanner.Sessions.Add(new SessionEntry { Sid = sid ?? ("sid-" + name), Pid = pid, Name = name, Ncf = name.ToLowerInvariant(),
+                                                    Persistent = "p-" + name, Device = "dev", Vol = vol });
+            Meters[pid] = new KeyValuePair<string, ILevelSource>(name.ToLowerInvariant(), meter);
+            return vol;
+        }
+
+        public FakeVolume AddApp(string name, int pid, double volume = 1.0, double sourceDb = -30.0)
+        {
+            FakeMeter m;
+            return AddApp(name, pid, out m, volume, sourceDb);
+        }
+
+        public TargetCfg Target(string name, Action<TargetCfg> values = null)
+        {
+            var t = new TargetCfg { Name = name, ActiveOn = false, AgcOn = false };
+            if (values != null) values(t);
+            S.TargetApps.Add(t);
+            return t;
+        }
+
+        public FakeTrigger Discord(double threshold = -36.0, double level = -60.0)
+        {
+            var cfg = new TriggerCfg { Name = "Discord.exe", Title = "", Threshold = threshold };
+            S.TriggerApps = new List<TriggerCfg> { cfg };
+            var trig = new FakeTrigger(level);
+            Triggers = new List<TriggerTarget> { new TriggerTarget(cfg, 1, trig) };
+            return trig;
+        }
+
+        /// <summary>Advance the clock, running ticks every dt and scheduled ramp steps in between.</summary>
+        public void Run(double seconds, double dt = 0.05, double step = 0.01)
+        {
+            double end = ClockF.T + seconds;
+            double nextTick = ClockF.T + dt;
+            while (ClockF.T < end - 1e-9)
+            {
+                ClockF.T = Math.Round(ClockF.T + step, 6);
+                var due = jobs.Where(j => j.Key <= ClockF.T + 1e-9).ToList();
+                jobs.RemoveAll(j => j.Key <= ClockF.T + 1e-9);
+                foreach (var j in due) j.Value();
+                if (ClockF.T >= nextTick - 1e-9)
+                {
+                    Tick(ClockF.T, dt);
+                    nextTick += dt;
+                }
+            }
+        }
+
+        public AppState St(string ncf) { return State[ncf]; }
+
+        /// <summary>The app quits. Windows keeps the volume it had at that moment for its next start.</summary>
+        public double CloseApp(string name)
+        {
+            var gone = Scanner.Sessions.Where(x => x.Name == name).ToList();
+            foreach (var x in gone) { Scanner.Sessions.Remove(x); Meters.Remove(x.Pid); ((FakeVolume)x.Vol).Expired = true; }
+            return gone.Count > 0 ? ((FakeVolume)gone[0].Vol).V : 1.0;
+        }
+    }
+
+    static class Program
+    {
+        static double Db(double v) { return 20 * Math.Log10(v); }
+
+        static readonly List<KeyValuePair<string, Action>> tests = new List<KeyValuePair<string, Action>>();
+        static void T(string name, Action body) { tests.Add(new KeyValuePair<string, Action>(name, body)); }
+
+        static int Main()
+        {
+            // ── DSP ──
+            T("knee", () =>
+            {
+                A.Near(Dsp.KneeGainReduction(-9, -20, 4, 0), 8.25, 1e-9);
+                A.Near(Dsp.KneeGainReduction(-50, -50, 4, 6), 0.5625, 1e-9);
+                A.Eq(Dsp.KneeGainReduction(-60, -20, 4, 6), 0.0);
+                A.Near(Dsp.KneeGainReduction(0, -60, 100, 0), 60.0, 1e-9);     // above 10:1 is a limiter
+            });
+            T("windowed gain", () =>
+            {
+                var h = new List<TimedValue> { new TimedValue(0, 0), new TimedValue(1, -20) };
+                A.Near(Dsp.WindowedGain(h, 0.9, 0, 0), 0, 1e-9);
+                A.Near(Dsp.WindowedGain(h, 1.2, 0, 0.1), -20, 1e-9);
+                A.Near(Dsp.WindowedGain(h, 1.05, 0, 0.1), 10 * Math.Log10((1 + 0.01) / 2), 1e-6);
+            });
+            T("latency estimator synthetic", () =>
+            {
+                var h = new List<TimedValue> { new TimedValue(0, 0), new TimedValue(1, -12) };
+                var est = new LatencyEstimator(0.1, 0.05);
+                var trace = Enumerable.Range(12, 20).Select(t => new TimedValue(t / 20.0, -30 + Dsp.WindowedGain(h, t / 20.0, 0.12, 0.1))).ToList();
+                A.Near(est.Analyze(trace, h) ?? -1, 0.12, 0.011);
+                var noisy = trace.Select((p, i) => new TimedValue(p.T, p.V + (i % 2 == 1 ? 5 : -5))).ToList();
+                A.False(est.Analyze(noisy, h).HasValue, "noisy");
+            });
+            T("curves", () =>
+            {
+                A.Near(Dsp.Ease(0.5, "linear"), 0.5, 1e-12);
+                A.Greater(Dsp.Ease(0.25, "fast"), 0.25);
+                A.Less(Dsp.Ease(0.25, "slow"), 0.25);
+                A.Less(Dsp.Ease(0.1, "smooth"), 0.1);
+                A.Greater(Dsp.Ease(0.9, "smooth"), 0.9);
+                foreach (string c in AppInfo.Curves) { A.Eq(Dsp.Ease(0, c), 0.0); A.Eq(Dsp.Ease(1, c), 1.0); }
+            });
+            T("K-weighting reference levels", () =>
+            {
+                Func<double, double, double, double, bool, double> tone = (freq, amp, left, right, weighted) =>
+                {
+                    var m = new KWeightedMeter(2, weighted: weighted);
+                    int n = 48000 * 2;
+                    var buf = new float[n * 2];
+                    for (int i = 0; i < n; i++)
+                    {
+                        double s = amp * Math.Sin(2 * Math.PI * freq * i / 48000.0);
+                        buf[2 * i] = (float)(s * left);
+                        buf[2 * i + 1] = (float)(s * right);
+                    }
+                    var e = new List<double>();
+                    m.Feed(buf, n, e);
+                    return e.Skip(4).Average();     // skip the filters' settling
+                };
+                A.Near(KWeightedMeter.EnergyToLufs(tone(997, 1.0, 1, 1, true)), 0.0, 0.05, "997 Hz stereo");
+                A.Near(KWeightedMeter.EnergyToLufs(tone(997, 1.0, 1, 0, true)), -3.01, 0.05, "997 Hz one channel");
+                double bass = KWeightedMeter.EnergyToLufs(tone(50, 0.5, 1, 1, true));
+                double mid = KWeightedMeter.EnergyToLufs(tone(1000, 0.5, 1, 1, true));
+                A.Less(bass, mid - 3, "bass counts less");
+                A.Near(KWeightedMeter.EnergyToRmsDb(tone(440, 0.5, 1, 1, false), 2), -9.03, 0.05, "rms");
+            });
+
+            // ── typed numbers ──
+            T("a positive number typed into a level box means the negative one", () =>
+            {
+                var c = System.Globalization.CultureInfo.InvariantCulture;
+                double v;
+                A.True(Config.ParseTyped("20", true, c, out v)); A.Eq(v, -20.0, "20 -> -20");
+                A.True(Config.ParseTyped(" -35 ", true, c, out v)); A.Eq(v, -35.0, "already negative");
+                A.True(Config.ParseTyped("0", true, c, out v)); A.Eq(v, 0.0, "zero");
+                A.True(Config.ParseTyped("12.5", true, c, out v)); A.Eq(v, -12.5, "decimal");
+                A.True(Config.ParseTyped("20", false, c, out v)); A.Eq(v, 20.0, "boxes that take positive values keep them");
+                A.False(Config.ParseTyped("", true, c, out v), "empty");
+                A.False(Config.ParseTyped("-", true, c, out v), "just a minus while typing");
+                A.False(Config.ParseTyped("abc", true, c, out v), "text");
+                A.False(Config.ParseTyped("NaN", true, c, out v), "NaN");
+                A.False(Config.ParseTyped("Infinity", true, c, out v), "infinity");
+            });
+
+            // ── settings ──
+            T("defaults", () =>
+            {
+                var s = Config.Sanitize(null);
+                A.Eq(s.MeasureMode, "lufs");
+                A.True(s.DefaultTarget.AgcOn, "normalize covers every app once switched on");
+                A.Eq(s.AgcRelease, 4);
+                A.False(s.AgcEnabled, "normalize itself starts off");
+                A.False(s.AgcMasterBoost);
+            });
+            T("bad values clamped", () =>
+            {
+                var s = Config.Sanitize(new Dictionary<string, object> { { "agc_release", 99999 }, { "agc_gate_db", "-90" },
+                    { "measure_mode", "nonsense" }, { "active_style", "x" }, { "restore_volume", -5 } });
+                A.Eq(s.AgcRelease, 7);
+                A.Eq(Config.Sanitize(new Dictionary<string, object> { { "agc_release", 0 } }).AgcRelease, 2);
+                A.Eq(s.AgcGateDb, -60.0);
+                A.Eq(s.MeasureMode, "lufs");
+                A.Eq(s.ActiveStyle, "duck");
+                A.Eq(s.RestoreVolume, 0);
+            });
+            T("migrate 1.15", () =>
+            {
+                var s = Config.Sanitize(new Dictionary<string, object> { { "duck_percent", 25 }, { "threshold_dbfs", -35 },
+                    { "trigger_name", "Discord.exe" }, { "trigger_title", "친구" } });
+                A.Eq(s.DefaultTarget.ActivePercent, 25);
+                A.Eq(s.TriggerApps.Count, 1);
+                A.Eq(s.TriggerApps[0].Title, "친구");
+                A.Eq(s.TriggerApps[0].Threshold, -35.0);
+            });
+            T("migrate 2.0 compressor modes", () =>
+            {
+                var apps = new[] { "{\"name\": \"Game.exe\", \"threshold\": -22, \"ratio\": 6, \"enabled\": true}" };
+                var own = Config.Sanitize(new Dictionary<string, object> { { "control_mode", "compressor" }, { "comp_source", "self" }, { "comp_apps", apps } });
+                A.Eq(own.TargetApps[0].Name, "Game.exe");
+                var side = Config.Sanitize(new Dictionary<string, object> { { "control_mode", "compressor" }, { "comp_source", "trigger" }, { "comp_apps", apps } });
+                A.Eq(side.ActiveStyle, "comp");
+                A.Eq(side.TargetApps[0].ActiveRatio, 6.0);
+            });
+            T("settings from 3.4", () =>
+            {
+                var s = Config.Sanitize(new Dictionary<string, object> { { "passive_enabled", 1 }, { "comp_knee_db", 6 },
+                    { "target_apps", new[] { "{\"name\": \"Game.exe\", \"passive_on\": true, \"passive_threshold\": -20, \"agc_on\": true, \"agc_target\": -18}" } } });
+                var t = s.TargetApps[0];
+                A.Eq(t.Name, "Game.exe"); A.True(t.ActiveOn); A.Eq(t.ActiveThreshold, -30.0); A.Eq(t.ActiveRatio, 4.0);
+                A.Eq(t.ActivePercent, 30); A.True(t.AgcOn); A.Eq(t.AgcTarget, -18.0);
+            });
+            T("registry round trip", () =>
+            {
+                Harness.Wipe();
+                var s = Config.Sanitize(null);
+                s.TargetApps.Add(new TargetCfg { Name = "Spotify.exe", AgcTarget = -18 });
+                s.TriggerApps.Add(new TriggerCfg { Name = AppInfo.MicName, Threshold = -45.0 });
+                s.AgcGateDb = -42.0;
+                s.LatencyMs = 73; s.LatencySamples = 5;
+                s.AgcRelease = 6;
+                Config.Write(s, Harness.TestKey);
+                var back = Config.Load(Harness.TestKey);
+                A.Eq(back.TargetApps[0].AgcTarget, -18.0);
+                A.Eq(back.TriggerApps[0].Name, AppInfo.MicName);
+                A.Eq(back.AgcGateDb, -42.0);
+                A.Eq(back.LatencyMs, 73); A.Eq(back.LatencySamples, 5);
+                A.Eq(back.AgcRelease, 6);
+                // the stored types are the Python build's (it must still be able to read them)
+                using (var key = Registry.CurrentUser.OpenSubKey(Harness.TestKey))
+                {
+                    A.Eq(key.GetValueKind("agc_gate_db"), RegistryValueKind.String);
+                    A.Eq((string)key.GetValue("agc_gate_db"), "-42.0");
+                    A.Eq(key.GetValueKind("target_apps"), RegistryValueKind.MultiString);
+                    A.Eq(key.GetValueKind("agc_enabled"), RegistryValueKind.DWord);
+                    A.Eq(key.GetValueKind("default_target"), RegistryValueKind.String);
+                }
+                Harness.Wipe();
+            });
+            T("settings from 4.x: normalize on for other apps, old measurements left in the registry", () =>
+            {
+                Harness.Wipe();
+                using (var key = Registry.CurrentUser.CreateSubKey(Harness.TestKey))
+                {
+                    key.SetValue("agc_enabled", 1, RegistryValueKind.DWord);
+                    key.SetValue("agc_measure_s", 180, RegistryValueKind.DWord);
+                    key.SetValue("agc_profiles", "{\"game.exe\": {\"h\": {\"100\": 3.5}, \"done\": true}}", RegistryValueKind.String);
+                    key.SetValue("default_target", "{\"agc_on\": false, \"agc_target\": -22}", RegistryValueKind.String);
+                    key.SetValue("target_apps", new[] { "{\"name\": \"Music.exe\", \"agc_on\": false, \"agc_ref\": \"loud\"}" }, RegistryValueKind.MultiString);
+                }
+                var s = Config.Load(Harness.TestKey);
+                A.True(s.AgcEnabled, "the switch stays as it was");
+                A.True(s.DefaultTarget.AgcOn, "other apps: on");
+                A.Eq(s.DefaultTarget.AgcTarget, -22.0, "target kept");
+                A.False(s.TargetApps[0].AgcOn, "an app the user switched off stays off");
+                Config.Write(s, Harness.TestKey);
+                var again = Config.Load(Harness.TestKey);
+                again.DefaultTarget.AgcOn = false;
+                Config.Write(again, Harness.TestKey);
+                A.False(Config.Load(Harness.TestKey).DefaultTarget.AgcOn, "switching it off later sticks");
+                using (var key = Registry.CurrentUser.OpenSubKey(Harness.TestKey))
+                    A.True(key.GetValue("agc_profiles") != null, "old measurements are not deleted (an older build can still use them)");
+                Harness.Wipe();
+            });
+            T("journal round trip", () =>
+            {
+                Config.WriteJournal(new List<Dictionary<string, object>> { new Dictionary<string, object> { { "instance_id", "a" }, { "process_name", "x.exe" }, { "volume", 0.4 } } }, Harness.TestKey);
+                double v;
+                Config.TryDouble(Config.LoadJournal(Harness.TestKey)[0]["volume"], out v);
+                A.Near(v, 0.4, 1e-9);
+                Harness.Wipe();
+            });
+
+            // ── ducking ──
+            Func<Action<Settings>, Harness> duck = extra => new Harness(s =>
+            {
+                s.ActiveEnabled = true; s.SmoothVolume = false; s.ShortSoundIgnoreMs = 0; s.DuckFadeMs = 0; s.RestoreFadeMs = 0;
+                if (extra != null) extra(s);
+            });
+            T("size-proportional ducking", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 1000; s.ActiveAttackMs = 20; s.ActiveReleaseMs = 150; s.DuckKneeDb = 0; });
+                var trig = h.Discord();
+                h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -50; t.ActiveRatio = 4; });
+                FakeMeter meter;
+                var vol = h.AddApp("Spotify.exe", 42, out meter, sourceDb: -30);
+                h.Run(1); A.Near(vol.V, 1.0, 1e-6);
+                trig.Level = -40; h.Run(1); A.Near(vol.V, 1.0, 1e-6);
+                trig.Level = -30; h.Run(1);
+                A.Near(h.St("spotify.exe").ActiveGr, 15.0, 0.15, "gr");
+                A.Near(h.St("spotify.exe").Input, -30.0, 0.2, "own level");
+                meter.SourceDb = -45; h.Run(1); A.Near(h.St("spotify.exe").ActiveGr, 3.75, 0.15);
+                meter.SourceDb = -55; h.Run(1); A.Less(h.St("spotify.exe").ActiveGr, 0.05);
+            });
+            T("return delay holds the floor", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 1000; s.ActiveAttackMs = 20; s.ActiveReleaseMs = 150; s.DuckKneeDb = 0; });
+                var trig = h.Discord();
+                h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -50; t.ActiveRatio = 4; });
+                h.AddApp("Spotify.exe", 42, sourceDb: -30);
+                trig.Level = -30; h.Run(1);
+                trig.Level = -60; h.Run(0.9); A.Greater(h.St("spotify.exe").ActiveGr, 14.5);
+                h.Run(0.6); A.Less(h.St("spotify.exe").ActiveGr, 5.0);
+            });
+            T("size-proportional minimum volume", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 500; s.ActiveAttackMs = 1; s.ActiveReleaseMs = 150; s.DuckKneeDb = 0; });
+                var trig = h.Discord();
+                var cfg = h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 20; t.ActiveMinPercent = 20; });
+                var vol = h.AddApp("Spotify.exe", 42, sourceDb: -14);
+                trig.Level = -30; h.Run(1); A.Places(vol.V, 0.2, 3, "floor");
+                trig.Level = -60; h.Run(0.3); A.Places(vol.V, 0.2, 3, "floor while holding");
+                cfg.ActiveMinPercent = 0;
+                trig.Level = -30; h.Run(1); A.Near(vol.V, 0.05, 0.002, "no floor at 0 %");
+                var back = Config.SanitizeTarget(new TargetCfg { ActiveMinPercent = 35 }.ToJson());
+                A.Eq(back.ActiveMinPercent, 35);
+                A.Eq(Config.SanitizeTarget(new Dictionary<string, object>()).ActiveMinPercent, 0);   // older saved settings: no floor
+            });
+            T("app heard later than the learned delay is not over-ducked", () =>
+            {
+                // the meter shows this app 0.3 s late while 0.09 s was learned: ducked sound used to be read as loud (1 %)
+                var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "comp"; s.SmoothVolume = true; s.ShortSoundIgnoreMs = 0;
+                                           s.DuckFadeMs = 0; s.RestoreHoldMs = 500; s.ActiveAttackMs = 1; s.ActiveReleaseMs = 500; s.DuckKneeDb = 0; });
+                h.FixedLatencyS = 0.09; h.MeterWindowS = LoudnessCapture.MeterWindowS;
+                var trig = h.Discord();
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 20; });
+                FakeMeter m;
+                var vol = h.AddApp("Game.exe", 42, out m, sourceDb: -20, lag: 0.3, window: LoudnessCapture.MeterWindowS);
+                h.Run(2);
+                double min = 1;
+                for (int i = 0; i < 10; i++)
+                {
+                    trig.Level = -20;
+                    for (int k = 0; k < 15; k++) { h.Run(0.1); min = Math.Min(min, vol.V); }
+                    trig.Level = -60; h.Run(0.4);
+                }
+                A.Greater(min, 0.09, "never far below the 10 % the limiter asks for");
+            });
+            T("volume percent", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 500; });
+                var trig = h.Discord();
+                h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActivePercent = 25; });
+                var vol = h.AddApp("Spotify.exe", 42);
+                trig.Level = -30; h.Run(0.3); A.Places(vol.V, 0.25, 3);
+                trig.Level = -60; h.Run(0.3); A.Places(vol.V, 0.25, 3, "hold");
+                h.Run(0.5); A.Places(vol.V, 1.0, 3);
+            });
+            T("changed values apply while running", () =>
+            {
+                foreach (bool smooth in new[] { false, true })
+                {
+                    var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; s.SmoothVolume = smooth; s.DuckFadeMs = 300; s.RestoreFadeMs = 300; });
+                    var trig = h.Discord();
+                    h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActivePercent = 50; });
+                    h.S.DefaultTarget.ActiveOn = true; h.S.DefaultTarget.ActivePercent = 50;
+                    var listed = h.AddApp("Spotify.exe", 42);
+                    var other = h.AddApp("Game.exe", 43);
+                    trig.Level = -20; h.Run(0.6);
+                    A.Places(listed.V, 0.5, 2, "listed 50 %");
+                    A.Places(other.V, 0.5, 2, "default 50 %");
+                    h.S.TargetApps[0].ActivePercent = 10;
+                    h.S.DefaultTarget.ActivePercent = 20;
+                    h.Run(0.6);
+                    A.Places(listed.V, 0.1, 2, "listed follows the new percent (smooth=" + smooth + ")");
+                    A.Places(other.V, 0.2, 2, "default follows the new percent (smooth=" + smooth + ")");
+                }
+                var c = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 0; s.ActiveAttackMs = 30; s.ActiveReleaseMs = 300; s.DuckKneeDb = 0; });
+                var ct = c.Discord();
+                c.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 2; });
+                c.AddApp("Game.exe", 42, sourceDb: -20);
+                ct.Level = -20; c.Run(0.6);
+                A.Near(c.St("game.exe").ActiveGr, 10.0, 0.3, "2:1");
+                A.Near(c.St("game.exe").CompOver, 20.0, 0.3, "over shown");
+                c.S.TargetApps[0].ActiveRatio = 4; c.Run(0.6);
+                A.Near(c.St("game.exe").ActiveGr, 15.0, 0.3, "ratio change applies");
+                c.S.TargetApps[0].ActiveThreshold = -30; c.Run(1.0);
+                A.Near(c.St("game.exe").ActiveGr, 7.5, 0.3, "threshold change applies");
+                A.True(c.GateOn, "gate state shown");
+            });
+            T("size-proportional holds steady when the reduced app measures below −60", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 0; s.ActiveAttackMs = 30; s.ActiveReleaseMs = 300; s.DuckKneeDb = 0; });
+                var trig = h.Discord();
+                h.Target("Quiet.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -60; t.ActiveRatio = Dsp.LimiterRatio; });
+                h.AddApp("Quiet.exe", 42, sourceDb: -56);     // turned down by 4 dB it measures −60: at the old floor
+                trig.Level = -20; h.Run(1.0);
+                double lowest = 99;
+                for (int i = 0; i < 40; i++) { h.Run(0.05); lowest = Math.Min(lowest, h.St("quiet.exe").ActiveGr); }
+                A.Greater(lowest, 3.5, "never lets go");
+            });
+            T("trigger family is not ducked", () =>
+            {
+                var h = duck(s => s.ActiveStyle = "duck");
+                var trig = h.Discord();
+                h.S.DefaultTarget.ActiveOn = true; h.S.DefaultTarget.ActivePercent = 10;
+                var vol = h.AddApp("Helper.exe", 77);
+                h.ProtectedPids = new HashSet<int> { 77 };
+                trig.Level = -20; h.Run(0.3);
+                A.Near(vol.V, 1.0, 1e-6);
+            });
+
+            // ── volume control ──
+            Func<bool, Tuple<Harness, FakeTrigger, FakeVolume>> vc = smooth =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = smooth; s.DuckFadeMs = 0; s.RestoreFadeMs = 0; s.RestoreHoldMs = 0; });
+                var trig = h.Discord();
+                h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActivePercent = 10; });
+                var vol = h.AddApp("Spotify.exe", 42);
+                return Tuple.Create(h, trig, vol);
+            };
+            T("smooth glides and stops", () =>
+            {
+                var x = vc(true);
+                x.Item1.Run(0.2);
+                x.Item2.Level = -20;
+                int start = x.Item3.Log.Count;
+                x.Item1.Run(0.3);
+                var values = x.Item3.Log.Skip(start).Select(p => p.V).ToList();
+                A.True(values.Count >= 3, "several steps");
+                A.True(values.Any(v => v > 0.15 && v < 0.95), "passes the middle");
+                A.Places(x.Item3.V, 0.1, 3);
+                A.Eq(values.Count, values.Distinct().Count(), "never the same value twice");
+                A.Eq(x.Item1.Ramps.Count, 0, "stepping stops");
+                x.Item2.Level = -60;
+                x.Item1.Run(0.3);
+                A.Places(x.Item3.V, 1.0, 3);
+            });
+            T("jump when smooth off", () =>
+            {
+                var x = vc(false);
+                x.Item2.Level = -20;
+                int start = x.Item3.Log.Count;
+                x.Item1.Run(0.3);
+                var values = x.Item3.Log.Skip(start).Select(p => p.V).ToList();
+                A.Eq(values.Count, 1);
+                A.Near(values[0], 0.1, 1e-6);
+            });
+            T("unchanged volume not re-read every tick", () =>
+            {
+                var x = vc(false);
+                x.Item2.Level = -20;
+                x.Item1.Run(0.5);
+                int reads = x.Item3.Reads;
+                x.Item1.Run(2.0);
+                A.True(x.Item3.Reads - reads <= 10, "reads " + (x.Item3.Reads - reads));
+            });
+            T("slider move adopted", () =>
+            {
+                var x = vc(false);
+                x.Item2.Level = -20;
+                x.Item1.Run(0.3);
+                x.Item3.V = 0.05;
+                x.Item1.Run(0.6);
+                x.Item2.Level = -60;
+                x.Item1.Run(0.3);
+                A.Places(x.Item3.V, 0.5, 2);
+            });
+
+            // ── vanished sessions ──
+            Func<Tuple<Harness, FakeVolume>> vanish = () =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; s.DuckFadeMs = 0; s.RestoreFadeMs = 0; s.RestoreHoldMs = 0; });
+                h.Discord(level: -20);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                FakeMeter m;
+                var vol = h.AddApp("Game.exe", 5, out m, volume: 0.8, sid: "headset-session");
+                return Tuple.Create(h, vol);
+            };
+            T("vanished session restored when reachable", () =>
+            {
+                var x = vanish();
+                x.Item1.Run(0.3); A.Places(x.Item2.V, 0.16, 3);
+                x.Item1.Scanner.Sessions.Clear();
+                x.Item1.Run(1.1); A.Places(x.Item2.V, 0.8, 3);
+                A.Eq(x.Item1.PendingRestore.Count, 1, "kept until the app opens again (Windows may not have kept it)");
+            });
+            T("vanished session restored when the device comes back", () =>
+            {
+                var x = vanish();
+                var h = x.Item1;
+                h.Run(0.3);
+                var old = h.Scanner.Sessions[0];
+                h.Scanner.Sessions.Clear();
+                x.Item2.Broken = true;
+                h.Run(1.1);
+                A.Eq(h.PendingRestore.Count, 1);
+                double v;
+                Config.TryDouble(Config.LoadJournal(h.RegPath)[0]["volume"], out v);
+                A.Near(v, 0.8, 1e-6, "journal");
+                ((FakeTrigger)h.Triggers[0].Cap).Level = -60;
+                x.Item2.Broken = false;
+                h.Scanner.Sessions.Add(old);
+                h.Run(1.1);
+                A.Places(x.Item2.V, 0.8, 3);
+                A.Eq(h.PendingRestore.Count, 0);
+            });
+
+            // ── latency ──
+            T("learns the meter delay", () =>
+            {
+                double trueLag = 0.08, window = 0.1;
+                var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; s.DuckFadeMs = 0; s.RestoreFadeMs = 0; s.RestoreHoldMs = 0; });
+                h.FixedLatencyS = null;
+                h.MeterWindowS = window;
+                h.Latency.WindowS = window;
+                var trig = h.Discord();
+                h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActivePercent = 25; });
+                FakeMeter m;
+                h.AddApp("Spotify.exe", 42, out m, sourceDb: -25, lag: trueLag, window: window);
+                for (int i = 0; i < 6; i++) { trig.Level = -20; h.Run(1.5); trig.Level = -60; h.Run(1.5); }
+                A.True(h.Latency.Learned >= 3, "learned " + h.Latency.Learned);
+                A.Near(h.LatencyS(), trueLag, 0.015);
+                A.Eq(h.S.LatencyMs, (int)Math.Round(h.LatencyS() * 1000));
+                A.Greater(h.Saves, 0);
+            });
+            T("compensation uses the delay", () =>
+            {
+                var errors = new Dictionary<string, double>();
+                foreach (var c in new[] { Tuple.Create("right", 0.08), Tuple.Create("none", 0.0) })
+                {
+                    var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; s.DuckFadeMs = 0; s.RestoreFadeMs = 0; s.RestoreHoldMs = 0; });
+                    h.FixedLatencyS = c.Item2;
+                    h.MeterWindowS = 0.1;
+                    var trig = h.Discord();
+                    h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActivePercent = 25; });
+                    FakeMeter m;
+                    h.AddApp("Spotify.exe", 42, out m, sourceDb: -25, lag: 0.08, window: 0.1);
+                    h.Run(1);
+                    trig.Level = -20;
+                    double worst = 0;
+                    for (int i = 0; i < 20; i++) { h.Run(0.05); worst = Math.Max(worst, Math.Abs(h.St("spotify.exe").Input + 25)); }
+                    errors[c.Item1] = worst;
+                }
+                A.Less(errors["right"], 0.5);
+                A.Greater(errors["none"], 5.0);
+            });
+
+            // ── ramp curves / trigger boost ──
+            T("volume % ramp follows the curve", () =>
+            {
+                var halfway = new Dictionary<string, double>();
+                // the fade runs in dB: 100 % → 10 % is 0 → −20 dB
+                foreach (string curve in new[] { "linear", "fast", "slow", "smooth" })
+                {
+                    var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; s.DuckFadeMs = 1000; s.RestoreFadeMs = 0; s.RestoreHoldMs = 0; s.DuckAttackCurve = curve; });
+                    var trig = h.Discord();
+                    h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActivePercent = 10; });
+                    var vol = h.AddApp("Spotify.exe", 42);
+                    trig.Level = -20;
+                    h.Run(0.5);
+                    halfway[curve] = 20 * Math.Log10(vol.V);
+                    h.Run(0.6);
+                    A.Near(20 * Math.Log10(vol.V), -20.0, 0.15, curve + " ends at the percent");
+                }
+                A.Near(halfway["linear"], -10.0, 1.2);
+                A.Near(halfway["smooth"], -10.0, 2.0);     // steepest in the middle, so the start-up tick shows more
+                A.Near(halfway["fast"], -15.0, 1.5);
+                A.Near(halfway["slow"], -5.0, 1.5);
+            });
+            T("volume % release follows its curve", () =>
+            {
+                var quarter = new Dictionary<string, double>();
+                foreach (string curve in new[] { "linear", "slow" })
+                {
+                    var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; s.DuckFadeMs = 0; s.RestoreFadeMs = 1000; s.RestoreHoldMs = 0; s.DuckReleaseCurve = curve; });
+                    var trig = h.Discord();
+                    h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActivePercent = 10; });
+                    var vol = h.AddApp("Spotify.exe", 42);
+                    trig.Level = -20; h.Run(0.3);
+                    trig.Level = -60; h.Run(0.25);
+                    quarter[curve] = 20 * Math.Log10(vol.V);
+                    h.Run(1.0);
+                    A.Places(vol.V, 1.0, 3, curve + " back to full");
+                }
+                A.Less(quarter["slow"], quarter["linear"] - 2.0);
+            });
+            T("size-proportional: a burst after a quiet moment is reduced at once", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 300; s.ActiveAttackMs = 30; s.ActiveReleaseMs = 500; s.DuckKneeDb = 0; });
+                var trig = h.Discord();
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 4; });
+                FakeMeter meter;
+                h.AddApp("Game.exe", 42, out meter, sourceDb: -20);
+                trig.Level = -20; h.Run(0.5);
+                A.Near(h.St("game.exe").ActiveGr, 15.0, 0.3, "loud");
+                meter.SourceDb = -45; h.Run(0.2);               // a short quiet moment inside the duck
+                A.Greater(h.St("game.exe").ActiveGr, 14.0, "the floor is kept through a short gap");
+                meter.SourceDb = -20; h.Run(0.05);
+                A.Greater(h.St("game.exe").ActiveGr, 14.0, "the next burst is already reduced");
+            });
+            T("ratio above 10 is a limiter", () =>
+            {
+                A.Near(Dsp.KneeGainReduction(-20, -40, 10, 0), 18.0, 1e-9, "10:1");
+                A.Near(Dsp.KneeGainReduction(-20, -40, Dsp.LimiterRatio, 0), 20.0, 1e-9, "∞ holds the threshold");
+                A.Near(Dsp.KneeGainReduction(-20, -40, 10.5, 0), 20.0, 1e-9, "anything above 10");
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 0; s.ActiveAttackMs = 30; s.ActiveReleaseMs = 500; s.DuckKneeDb = 0; });
+                var trig = h.Discord();
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = Dsp.LimiterRatio; });
+                var vol = h.AddApp("Game.exe", 42, sourceDb: -20);
+                trig.Level = -20; h.Run(0.5);
+                A.Near(20 * Math.Log10(vol.V), -20.0, 0.3, "the game comes out at the threshold");
+            });
+            T("size-proportional release finishes within its time", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 0; s.ActiveAttackMs = 30; s.ActiveReleaseMs = 500; s.DuckKneeDb = 0; });
+                var trig = h.Discord();
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 4; });
+                h.AddApp("Game.exe", 42, sourceDb: -20);
+                trig.Level = -20; h.Run(0.1);
+                A.Greater(h.St("game.exe").ActiveGr, 14.0, "attack reached within 100 ms");
+                trig.Level = -60; h.Run(0.55);
+                A.Less(h.St("game.exe").ActiveGr, 1.0, "released after 0.5 s");
+            });
+            T("trigger app raised while ducking", () =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; s.DuckFadeMs = 0; s.RestoreFadeMs = 0; s.RestoreHoldMs = 0; s.DuckTriggerBoostDb = 6; s.ActiveAttackMs = 10; s.ActiveReleaseMs = 50; });
+                var cfg = new TriggerCfg { Name = "Discord.exe", Threshold = -36.0 };
+                h.S.TriggerApps = new List<TriggerCfg> { cfg };
+                FakeMeter discordMeter;
+                var discordVol = h.AddApp("Discord.exe", 1, out discordMeter, volume: 0.5, sourceDb: -60);
+                h.Triggers = new List<TriggerTarget> { new TriggerTarget(cfg, 1, discordMeter) };
+                h.ProtectedPids = new HashSet<int> { 1 };
+                h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActivePercent = 25; });
+                var spotify = h.AddApp("Spotify.exe", 42);
+                discordMeter.SourceDb = -24;
+                h.Run(1.0);
+                A.Near(Db(discordVol.V / 0.5), 6.0, 0.2, "boost");
+                A.Places(spotify.V, 0.25, 2);
+                A.Near(h.TriggerReadings["discord.exe"], -30.0, 0.5, "gate ignores our boost");
+                discordMeter.SourceDb = -60;
+                h.Run(1.0);
+                A.Places(discordVol.V, 0.5, 2);
+                A.Places(spotify.V, 1.0, 2);
+            });
+
+            // ── normalize ──
+            Func<Action<Settings>, Harness> agc = extra =>
+            {
+                var h = new Harness(s =>
+                {
+                    s.ActiveEnabled = false; s.AgcEnabled = true; s.SmoothVolume = false; s.AgcMinVolume = 5; s.AgcGateDb = -50.0;
+                    if (extra != null) extra(s);
+                });
+                h.S.DefaultTarget.AgcOn = true;
+                h.S.DefaultTarget.AgcTarget = -20;
+                return h;
+            };
+            T("normalize: a loud app is turned down within a second, a quiet one raised", () =>
+            {
+                var h = agc(null);
+                var loud = h.AddApp("Loud.exe", 1, volume: 1.0, sourceDb: -8);
+                var quiet = h.AddApp("Quiet.exe", 2, volume: 0.5, sourceDb: -32);
+                h.Run(1.0);
+                A.Less(Db(loud.V), -9.0, "loud: most of the way down after 1 s");
+                h.Run(10);
+                A.Near(Db(loud.V) - 8, -20.0, 0.3, "loud at the target");
+                A.Places(quiet.V, 1.0, 2, "quiet: raised as far as it goes");
+            });
+            T("normalize: two games equally loud whatever their sliders", () =>
+            {
+                var h = agc(null);
+                var a = h.AddApp("GameA.exe", 1, volume: 0.10, sourceDb: -15);
+                var b = h.AddApp("GameB.exe", 2, volume: 1.00, sourceDb: -8);
+                h.Run(20);
+                A.Near(Db(a.V) - 15, -20.0, 0.3);
+                A.Near(Db(b.V) - 8, -20.0, 0.3);
+            });
+            T("normalize: limited by headroom and minimum", () =>
+            {
+                var h = agc(s => s.AgcMinVolume = 20);
+                var quiet = h.AddApp("Quiet.exe", 1, volume: 0.5, sourceDb: -30);
+                var loud = h.AddApp("Loud.exe", 2, volume: 1.0, sourceDb: -5);
+                h.Run(20);
+                A.Places(quiet.V, 1.0, 2);
+                A.Places(loud.V, 0.20, 2);
+            });
+            T("normalize: follows the sound, down fast and back up slowly", () =>
+            {
+                var h = agc(null);
+                FakeMeter m;
+                var v = h.AddApp("Game.exe", 7, out m, volume: 1.0, sourceDb: -30);
+                h.Run(15);
+                A.Places(v.V, 1.0, 2, "quiet scene: at the top");
+                m.SourceDb = -10; h.Run(1.5);
+                A.Less(Db(v.V), -7.0, "fight turned down within 1.5 s");
+                h.Run(5);
+                A.Near(Db(v.V), -10.0, 0.3, "fight at the target");
+                m.SourceDb = -30; h.Run(1.0);
+                A.Less(Db(v.V), -5.0, "quiet again: not raised at once");
+                h.Run(15);
+                A.Places(v.V, 1.0, 2, "quiet again: raised back after a while");
+            });
+            T("normalize: release time 2 raises faster than 7", () =>
+            {
+                Func<int, double> after = release =>
+                {
+                    var h = agc(s => s.AgcRelease = release);
+                    FakeMeter m;
+                    var v = h.AddApp("Game.exe", 7, out m, volume: 1.0, sourceDb: -5);
+                    h.Run(10);
+                    m.SourceDb = -25; h.Run(3);
+                    return Db(v.V);
+                };
+                double fast = after(2), normal = after(4), slow = after(7);
+                A.Greater(fast, normal + 2, "2 faster than 4");
+                A.Greater(normal, slow + 2, "4 faster than 7");
+                A.Near(AudioEngine.NormUpRate(4), 5.0, 1e-9);
+                A.Near(AudioEngine.NormUpRate(99), AudioEngine.NormUpRate(7), 1e-9, "out of range clamped");
+            });
+            T("normalize: pauses never raise the volume", () =>
+            {
+                var h = agc(null);
+                FakeMeter m;
+                var v = h.AddApp("Voice.exe", 7, out m, volume: 1.0, sourceDb: -10);
+                h.Run(10);
+                double talking = v.V;
+                m.SourceDb = -58; h.Run(30);              // only noise, below the silence threshold
+                A.Places(v.V, talking, 3, "held through the pause");
+                var fresh = h.AddApp("Silent.exe", 8, volume: 0.7, sourceDb: -60);
+                h.Run(10);
+                A.Places(fresh.V, 0.7, 3, "an app that never made a sound is left alone");
+            });
+            T("normalize: steady sound settles without bouncing, even with a long meter delay", () =>
+            {
+                var h = agc(s => s.AgcMinVolume = 0);
+                FakeMeter m;
+                var v = h.AddApp("Game.exe", 7, out m, volume: 0.3, sourceDb: -45, lag: 0.25, window: 0.4);
+                h.FixedLatencyS = 0.25; h.MeterWindowS = 0.4;
+                h.S.DefaultTarget.AgcTarget = -40;
+                h.Run(20);
+                m.SourceDb = -5;                         // 40 dB louder: a long way down
+                h.Run(2.0);
+                double lowest = 9, worstRise = 0;
+                for (int i = 0; i < 300; i++)
+                {
+                    h.Run(0.05);
+                    double db = Db(v.V);
+                    worstRise = Math.Max(worstRise, db - lowest);
+                    lowest = Math.Min(lowest, db);
+                }
+                A.Less(worstRise, 0.5, "volume went back up on the way down");
+                A.Near(Db(v.V), -35.0, 0.5, "reached the target");
+                double before = v.V; h.Run(20);
+                A.Near(Db(v.V), Db(before), 0.2, "stays put while the sound is steady");
+            });
+            T("normalize: target change applies at once", () =>
+            {
+                var h = agc(null);
+                var app = h.Target("Game.exe", t => { t.AgcOn = true; t.AgcTarget = -20; });
+                var vol = h.AddApp("Game.exe", 7, volume: 1.0, sourceDb: -10);
+                h.Run(10);
+                app.AgcTarget = -26;
+                h.Run(2);
+                A.Near(Db(vol.V), -16.0, 0.3);
+            });
+            T("normalize: own mixer volume corrected", () =>
+            {
+                var h = agc(null);
+                h.Scanner.Own = 0.18;
+                var vol = h.AddApp("Game.exe", 7, volume: 0.5, sourceDb: -10);
+                h.Run(15);
+                A.Near(h.St("game.exe").AgcLevel ?? 99, -10.0, 0.3, "loudness as at 100 %");
+                A.Places(vol.V, Math.Pow(10, -10 / 20.0), 2);
+            });
+            T("normalize: switching off restores", () =>
+            {
+                var h = agc(null);
+                var vol = h.AddApp("Game.exe", 7, volume: 0.5, sourceDb: -10);
+                h.Run(15);
+                h.S.AgcEnabled = false;
+                h.Run(5);
+                A.Places(vol.V, 0.5, 3);
+                A.Eq(h.OriginalVolumes.Count, 0);
+                A.True(h.St("game.exe").AgcLevel == null || !h.State.ContainsKey("game.exe"), "estimate dropped");
+            });
+            T("normalize: off for one app, on for the rest", () =>
+            {
+                var h = agc(null);
+                h.Target("Music.exe", t => t.AgcOn = false);
+                var music = h.AddApp("Music.exe", 1, volume: 0.8, sourceDb: -5);
+                var game = h.AddApp("Game.exe", 2, volume: 0.8, sourceDb: -5);
+                h.Run(10);
+                A.Places(music.V, 0.8, 3, "left alone");
+                A.Less(game.V, 0.3, "turned down");
+            });
+
+            // ── master boost ──
+            Func<bool, Tuple<Harness, FakeVolume, FakeMeter, FakeVolume, FakeMeter>> mb = enabled =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = false; s.AgcEnabled = true; s.SmoothVolume = false; s.AgcMinVolume = 1; s.AgcMasterBoost = enabled; s.AgcMasterBoostMaxDb = 20; });
+                h.S.DefaultTarget.AgcOn = true;
+                h.S.DefaultTarget.AgcTarget = -20;
+                h.FakeMasterVol.Db = -20.0;
+                FakeMeter q, l;
+                var qv = h.AddApp("Quiet.exe", 1, out q, volume: 1.0, sourceDb: -30);
+                var lv = h.AddApp("Loud.exe", 2, out l, volume: 1.0, sourceDb: -14);
+                return Tuple.Create(h, qv, q, lv, l);
+            };
+            T("quiet app reaches the target through the master", () =>
+            {
+                var x = mb(true);
+                var h = x.Item1;
+                h.Run(45);
+                A.Near(h.FakeMasterVol.Db, -10.0, 0.3, "master +10");
+                Func<FakeMeter, double> heard = m => m.LevelDb + (h.FakeMasterVol.Db + 20.0);
+                A.Near(heard(x.Item3), -20.0, 0.5, "quiet heard");
+                A.Near(heard(x.Item5), -20.0, 0.5, "loud heard");
+                A.True(Config.LoadJournal(h.RegPath).Any(i => i.ContainsKey("master_db") && Math.Abs(Convert.ToDouble(i["master_db"]) + 20.0) < 1e-9), "journal");
+                h.End();
+                A.Places(h.FakeMasterVol.Db, -20.0, 3);
+                A.Places(x.Item2.V, 1.0, 3);
+                A.Places(x.Item4.V, 1.0, 3);
+            });
+            T("without master boost nothing moves the master", () =>
+            {
+                var x = mb(false);
+                x.Item1.Run(45);
+                A.Eq(x.Item1.FakeMasterVol.Log.Count, 0);
+                A.Near(x.Item3.LevelDb, -30.0, 0.3);
+            });
+            T("user moving the master is respected", () =>
+            {
+                var x = mb(true);
+                var h = x.Item1;
+                h.Run(45);
+                h.FakeMasterVol.Db -= 6.0;
+                h.Run(5);
+                A.Near(h.MasterBaseDb.Value, -26.0, 0.3);
+                h.End();
+                A.Places(h.FakeMasterVol.Db, -26.0, 3);
+            });
+
+            // ── edge cases: odd apps, odd sounds, odd timing ──
+            Action<FakeVolume, string> sane = (v, what) =>
+            {
+                foreach (var p in v.Log)
+                    if (double.IsNaN(p.V) || double.IsInfinity(p.V) || p.V < 0 || p.V > 1)
+                        throw new TestFailed(what + ": wrote volume " + p.V);
+            };
+            foreach (string style in new[] { "duck", "comp" })
+            {
+                string st = style;
+                T("broken meter readings (NaN/∞) never reach a volume [" + st + "]", () =>
+                {
+                    var h = duck(s => { s.ActiveStyle = st; s.RestoreHoldMs = 0; s.DuckKneeDb = 0; s.AgcEnabled = true; });
+                    var trig = h.Discord();
+                    h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 4; t.ActivePercent = 30; t.AgcOn = true; });
+                    FakeMeter m;
+                    var vol = h.AddApp("Game.exe", 42, out m, sourceDb: -20);
+                    trig.Level = -20; h.Run(1);
+                    foreach (double bad in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+                    {
+                        m.SourceDb = bad; h.Run(0.5);
+                        m.SourceDb = -20; h.Run(0.5);
+                    }
+                    trig.Level = double.NaN; h.Run(0.5);
+                    trig.Level = -20; h.Run(1);
+                    sane(vol, "game");
+                    A.False(double.IsNaN(h.St("game.exe").ActiveGr) || double.IsNaN(h.St("game.exe").AgcGain), "state stays a number");
+                    if (st == "comp") A.Near(h.St("game.exe").ActiveGr, 15.0, 0.5, "keeps working afterwards");
+                    else A.Places(vol.V, 0.3, 2, "keeps working afterwards");
+                    trig.Level = -60; h.Run(1); h.End();
+                    A.Places(vol.V, 1.0, 3, "restored");
+                });
+            }
+            T("app closes while ducked and opens again", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; });
+                var trig = h.Discord(level: -20);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                var first = h.AddApp("Game.exe", 5, volume: 0.6);
+                h.Run(0.5); A.Places(first.V, 0.12, 3);
+                h.Scanner.Sessions.Clear(); h.Meters.Clear();
+                h.Run(0.5); A.Places(first.V, 0.6, 3, "closed session put back");
+                FakeMeter m;
+                var second = h.AddApp("Game.exe", 9, out m, volume: 0.6, sid: "new-session");
+                h.Run(0.5); A.Places(second.V, 0.12, 3, "new instance ducked from its own volume");
+                trig.Level = -60; h.Run(0.5); A.Places(second.V, 0.6, 3);
+                A.Eq(h.OriginalVolumes.Count, 0, "nothing left to restore");
+            });
+            foreach (string mode in new[] { "original", "fixed" })
+            {
+                string md = mode;
+                T("app closed while ducked opens again at its own volume, no shrinking [" + md + "]", () =>
+                {
+                    var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; s.RestoreMode = md; s.RestoreVolume = 60; });
+                    var trig = h.Discord(level: -20);
+                    h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                    h.AddApp("Game.exe", 5, volume: 0.6);
+                    for (int round = 1; round <= 3; round++)
+                    {
+                        trig.Level = -20; h.Run(0.5);
+                        double left = h.CloseApp("Game.exe");          // closed while ducked
+                        A.Places(left, 0.12, 3, "round " + round + ": ducked when it closed");
+                        h.Run(0.5);
+                        trig.Level = -60;
+                        FakeMeter gm; var again = h.AddApp("Game.exe", 10 + round, out gm, volume: left, sid: "s" + round);   // Windows reopens it ducked
+                        h.Run(0.5);
+                        A.Places(again.V, 0.6, 3, "round " + round + ": put back when it opened again");
+                        trig.Level = -20; h.Run(0.5);
+                        A.Places(again.V, 0.12, 3, "round " + round + ": ducked from 60 %, not from the ducked volume");
+                        trig.Level = -60; h.Run(0.5);
+                        A.Places(again.V, 0.6, 3, "round " + round + ": back to 60 %");
+                    }
+                    A.Eq(h.PendingRestore.Count, 0, "nothing left over");
+                });
+            }
+            T("Windows shutting down: the game quit just before this program", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; });
+                var trig = h.Discord(level: -20);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                h.AddApp("Game.exe", 5, volume: 0.6);
+                h.Run(0.5);
+                double left = h.CloseApp("Game.exe");   // no tick in between: this program closes right after
+                h.End();
+                var next = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; s.RestoreHoldMs = 0; s.DuckFadeMs = 0; s.RestoreFadeMs = 0; }, wipe: false);
+                A.Eq(next.RecoverInterruptedVolumes(), 0, "the game is not running yet");
+                var trig2 = next.Discord(level: -60);
+                next.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                FakeMeter nm; var again = next.AddApp("Game.exe", 7, out nm, volume: left, sid: "after-reboot");
+                next.Run(0.5);
+                A.Places(again.V, 0.6, 3, "put back when the game started after the reboot");
+                trig2.Level = -20; next.Run(0.5);
+                A.Places(again.V, 0.12, 3, "ducked from 60 %");
+                trig2.Level = -60; next.Run(0.5);
+                A.Places(again.V, 0.6, 3);
+            });
+            T("several sessions of one app: a closed one does not overwrite the others", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; });
+                var trig = h.Discord(level: -20);
+                h.Target("chrome.exe", t => { t.ActiveOn = true; t.ActivePercent = 50; });
+                FakeMeter m;
+                var a = h.AddApp("chrome.exe", 10, out m, volume: 1.0, sid: "c1");
+                var b = h.AddApp("chrome.exe", 11, out m, volume: 0.4, sid: "c2");
+                h.Run(0.5);
+                h.Scanner.Sessions.RemoveAll(x => x.Sid == "c1"); a.Expired = true;   // one tab closes while ducked
+                h.Run(0.5);
+                trig.Level = -60; h.Run(1.0);
+                A.Places(b.V, 0.4, 3, "the other tab keeps its own volume");
+            });
+            T("one app with several processes and sessions", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; });
+                var trig = h.Discord();
+                h.Target("chrome.exe", t => { t.ActiveOn = true; t.ActivePercent = 50; });
+                FakeMeter m;
+                var a = h.AddApp("chrome.exe", 10, out m, volume: 1.0, sid: "c1");
+                var b = h.AddApp("chrome.exe", 11, out m, volume: 0.4, sid: "c2");
+                var c = h.AddApp("chrome.exe", 12, out m, volume: 0.0, sid: "c3");   // muted tab stays muted
+                trig.Level = -20; h.Run(0.5);
+                A.Places(a.V, 0.5, 3); A.Places(b.V, 0.2, 3); A.Places(c.V, 0.0, 3);
+                trig.Level = -60; h.Run(0.5);
+                A.Places(a.V, 1.0, 3); A.Places(b.V, 0.4, 3); A.Places(c.V, 0.0, 3);
+            });
+            T("session that stops answering mid-duck", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; });
+                var trig = h.Discord(level: -20);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                var vol = h.AddApp("Game.exe", 5, volume: 0.8);
+                var ok = h.AddApp("Music.exe", 6);
+                h.Target("Music.exe", t => { t.ActiveOn = true; t.ActivePercent = 50; });
+                h.Run(0.5);
+                vol.Broken = true;
+                h.Run(0.5);
+                A.Places(ok.V, 0.5, 3, "other apps keep working");
+                h.Scanner.Sessions.RemoveAll(x => x.Name == "Game.exe");
+                h.Run(0.5);
+                A.Eq(h.PendingRestore.Count, 1, "remembered for later");
+            });
+            T("audio service hiccup does not drop the ducking", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; });
+                var trig = h.Discord(level: -20);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                var vol = h.AddApp("Game.exe", 5);
+                h.Run(0.5);
+                h.Scanner.Throw = true;
+                h.Run(1.0);       // must not throw (the window would restore every volume and duck again: pumping)
+                A.Places(vol.V, 0.2, 3, "held while the scan fails");
+                h.Scanner.Throw = false;
+                trig.Level = -60; h.Run(0.5);
+                A.Places(vol.V, 1.0, 3, "recovers");
+            });
+            T("trigger capture that throws is skipped", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; });
+                var trig = h.Discord(level: -20);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                var vol = h.AddApp("Game.exe", 5);
+                h.Run(0.5);
+                trig.Throw = true; h.Run(0.5);
+                A.Places(vol.V, 1.0, 3, "a dead trigger counts as quiet");
+            });
+            T("trigger app that is also a target, excluded and system apps are left alone", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; s.ExcludedProcessNames = new List<string> { "Obs64.exe" }; });
+                var trig = h.Discord();
+                h.S.DefaultTarget.ActiveOn = true; h.S.DefaultTarget.ActivePercent = 10;
+                h.Target("Discord.exe", t => { t.ActiveOn = true; t.ActivePercent = 10; });
+                var discord = h.AddApp("Discord.exe", 1);
+                var obs = h.AddApp("obs64.exe", 2);
+                var sys = h.AddApp(AppInfo.SystemSounds, 3);
+                var game = h.AddApp("Game.exe", 4);
+                trig.Level = -20; h.Run(0.5);
+                A.Places(discord.V, 1.0, 3, "trigger"); A.Places(obs.V, 1.0, 3, "excluded (case-insensitive)");
+                A.Places(sys.V, 1.0, 3, "system sounds"); A.Places(game.V, 0.1, 3, "default target");
+            });
+            T("flickering trigger: short sounds ignored, no chatter", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.ShortSoundIgnoreMs = 200; s.RestoreHoldMs = 500; });
+                var trig = h.Discord();
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                var vol = h.AddApp("Game.exe", 5);
+                for (int i = 0; i < 40; i++) { trig.Level = i % 2 == 0 ? -10 : -60; h.Run(0.1); }
+                A.Places(vol.V, 1.0, 3, "clicks shorter than the ignore time");
+                trig.Level = -10; h.Run(0.5);
+                int writes = vol.Log.Count;
+                for (int i = 0; i < 20; i++) { trig.Level = i % 2 == 0 ? -10 : -60; h.Run(0.15); }   // gaps shorter than the hold
+                A.Eq(vol.Log.Count, writes, "held through short gaps");
+            });
+            T("settings changed while ducked", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; s.DuckKneeDb = 0; });
+                var trig = h.Discord(level: -20);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; t.ActiveThreshold = -40; t.ActiveRatio = 2; });
+                var vol = h.AddApp("Game.exe", 5, sourceDb: -20);
+                h.Run(0.5); A.Places(vol.V, 0.2, 3);
+                h.S.ActiveStyle = "comp"; h.Run(2);
+                A.Near(Db(vol.V), -10.0, 0.5, "switched style");
+                h.S.TargetApps[0].ActiveOn = false; h.Run(2);
+                A.Places(vol.V, 1.0, 2, "switched off for the app");
+                h.S.TargetApps[0].ActiveOn = true; h.Run(2);
+                h.S.TargetApps.Clear(); h.Run(2);
+                A.Places(vol.V, 1.0, 2, "removed from the list");
+                h.S.TargetApps.Add(new TargetCfg { Name = "Game.exe", ActiveOn = true, ActivePercent = 20 });
+                h.S.ActiveStyle = "duck"; h.Run(0.5);
+                h.S.ActiveEnabled = false; h.Run(3);
+                A.Places(vol.V, 1.0, 3, "ducking switched off");
+                h.S.ActiveEnabled = true; h.Run(0.5); h.S.TriggerApps.Clear(); h.Run(3);
+                A.Places(vol.V, 1.0, 3, "trigger removed");
+            });
+            T("fixed restore volume", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; s.RestoreMode = "fixed"; s.RestoreVolume = 70; });
+                var trig = h.Discord(level: -20);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                var vol = h.AddApp("Game.exe", 5, volume: 0.3);
+                h.Run(0.5); trig.Level = -60; h.Run(0.5);
+                A.Places(vol.V, 0.7, 3);
+            });
+            T("long random run: volumes stay valid and come back exactly", () =>
+            {
+                var rnd = new Random(7);
+                foreach (string st in new[] { "duck", "comp" })
+                foreach (bool smooth in new[] { false, true })
+                foreach (bool withAgc in new[] { false, true })
+                {
+                    var h = new Harness(s =>
+                    {
+                        s.ActiveEnabled = true; s.ActiveStyle = st; s.SmoothVolume = smooth; s.AgcEnabled = withAgc; s.AgcRelease = 2;
+                        s.ShortSoundIgnoreMs = 100; s.RestoreHoldMs = 300; s.DuckFadeMs = 200; s.RestoreFadeMs = 400;
+                    });
+                    var trig = h.Discord();
+                    h.S.DefaultTarget.ActiveOn = true; h.S.DefaultTarget.ActivePercent = 25; h.S.DefaultTarget.AgcOn = withAgc;
+                    h.Target("Spotify.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -45; t.ActiveRatio = Dsp.LimiterRatio; t.ActivePercent = 5; t.AgcOn = withAgc; });
+                    var bases = new[] { 1.0, 0.35, 0.02, 0.8 };
+                    var names = new[] { "Spotify.exe", "Game.exe", "Video.exe", "Browser.exe" };
+                    var vols = new List<FakeVolume>(); var meters = new List<FakeMeter>();
+                    for (int i = 0; i < names.Length; i++)
+                    {
+                        FakeMeter m;
+                        vols.Add(h.AddApp(names[i], 100 + i, out m, volume: bases[i], sourceDb: -30, lag: 0.08, window: 0.1));
+                        meters.Add(m);
+                    }
+                    h.FixedLatencyS = 0.08; h.MeterWindowS = 0.1;
+                    for (int step = 0; step < 600; step++)        // 2 minutes in 0.2 s steps
+                    {
+                        if (rnd.NextDouble() < 0.15) trig.Level = rnd.NextDouble() < 0.5 ? -60 : -70 + rnd.NextDouble() * 70;
+                        foreach (var m in meters)
+                            if (rnd.NextDouble() < 0.2) m.SourceDb = rnd.NextDouble() < 0.2 ? -120 : -70 + rnd.NextDouble() * 75;
+                        h.Run(0.2);
+                    }
+                    string what = st + (smooth ? " smooth" : "") + (withAgc ? " agc" : "");
+                    for (int i = 0; i < vols.Count; i++) sane(vols[i], what + " " + names[i]);
+                    h.End();
+                    for (int i = 0; i < vols.Count; i++) A.Places(vols[i].V, bases[i], 3, what + " restored " + names[i]);
+                    A.Eq(h.OriginalVolumes.Count, 0, what + " nothing left");
+                }
+            });
+            T("apps coming and going for hours leave nothing behind", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 0; s.AgcEnabled = true; });
+                var trig = h.Discord(level: -20);
+                h.S.DefaultTarget.ActiveOn = true; h.S.DefaultTarget.ActiveThreshold = -50; h.S.DefaultTarget.AgcOn = true;
+                for (int i = 0; i < 300; i++)
+                {
+                    FakeMeter m;
+                    h.AddApp("App" + (i % 40) + ".exe", 1000 + i, out m, sid: "s" + i);
+                    h.Run(0.4);
+                    h.Scanner.Sessions.RemoveAt(0); h.Meters.Remove(1000 + i);
+                }
+                h.Scanner.Sessions.Clear(); h.Meters.Clear();
+                h.Run(65);
+                A.Eq(h.OriginalVolumes.Count, 0, "original volumes");
+                A.Eq(h.Ramps.Count, 0, "ramps");
+                A.True(h.State.Count == 0, "app states left: " + h.State.Count);
+                A.True(h.SelfCaptures.Count == 0, "captures left: " + h.SelfCaptures.Count);
+                A.True(h.DiagnosticLines.Count <= 500, "log bounded");
+                foreach (var f in typeof(AudioEngine).GetFields(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+                {
+                    var coll = f.GetValue(h) as System.Collections.ICollection;
+                    if (coll != null && f.Name != "loggedSessions" && f.Name != "loggedOrder")
+                        A.True(coll.Count == 0, f.Name + " left " + coll.Count);
+                }
+            });
+            T("many apps at once stay cheap", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 0; s.AgcEnabled = true; s.SmoothVolume = true; });
+                var trig = h.Discord(level: -20);
+                h.S.DefaultTarget.ActiveOn = true; h.S.DefaultTarget.ActiveThreshold = -50; h.S.DefaultTarget.AgcOn = true;
+                for (int i = 0; i < 150; i++) h.AddApp("App" + i + ".exe", 2000 + i, sourceDb: -20 - i % 30);
+                h.Run(2);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 200; i++) h.Tick(h.ClockF.T += 0.05, 0.05);
+                double ms = sw.Elapsed.TotalMilliseconds / 200;
+                Console.WriteLine("      (150 apps: " + ms.ToString("F3") + " ms per tick)");
+                A.Less(ms, 5.0, "ms per tick");
+            });
+            T("meter comes to rest after a sound and silent buffers cost nothing", () =>
+            {
+                int fs = KWeightedMeter.SampleRate, n = fs / 100;
+                var meter = new KWeightedMeter(2);
+                var reference = new KWeightedMeter(2);
+                var buf = new float[n * 2];
+                var outA = new List<double>(); var outB = new List<double>();
+                for (int k = 0; k < 50; k++)          // half a second of 1 kHz at about −20 dBFS
+                {
+                    for (int i = 0; i < n; i++) buf[2 * i] = buf[2 * i + 1] = (float)(0.1 * Math.Sin(2 * Math.PI * 1000 * (k * n + i) / fs));
+                    meter.Feed(buf, n, outA); reference.Feed(buf, n, outB);
+                }
+                Array.Clear(buf, 0, buf.Length);
+                int restAfter = -1;
+                for (int k = 0; k < 1500; k++)        // 15 s of silence
+                {
+                    meter.FeedSilence(n, buf, outA); reference.Feed(buf, n, outB);
+                    if (restAfter < 0 && meter.AtRest) restAfter = k;
+                }
+                A.True(restAfter >= 0 && restAfter < 300, "at rest within 3 s (" + restAfter * 10 + " ms)");
+                A.Eq(outA.Count, outB.Count, "same number of blocks");
+                for (int i = 0; i < outA.Count; i++)
+                    A.Near(KWeightedMeter.EnergyToLufsDeep(outA[i]), KWeightedMeter.EnergyToLufsDeep(outB[i]), 0.01, "block " + i);
+            });
+            foreach (string style in new[] { "comp", "duck" })
+            foreach (double assumed in new[] { 0.12, 0.05, 0.25 })
+            {
+                string sty = style; double lat = assumed;
+                T("ducking + normalize together: loudness unbiased [" + sty + ", latency guess " + lat + " s]", () =>
+                {
+                    var h = new Harness(s =>
+                    {
+                        s.ActiveEnabled = true; s.ActiveStyle = sty; s.AgcEnabled = true; s.SmoothVolume = true; s.AgcGateDb = -50;
+                        s.ShortSoundIgnoreMs = 0; s.RestoreHoldMs = 300; s.DuckKneeDb = 0; s.ActiveAttackMs = 20; s.ActiveReleaseMs = 300;
+                        s.DuckFadeMs = 100; s.RestoreFadeMs = 300;
+                    });
+                    var trig = h.Discord();
+                    h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -50; t.ActiveRatio = 10; t.ActivePercent = 30; t.AgcOn = true; t.AgcTarget = -30; });
+                    FakeMeter m;
+                    var vol = h.AddApp("Game.exe", 7, out m, volume: 1.0, sourceDb: -20, lag: 0.12, window: 0.1);
+                    h.FixedLatencyS = lat; h.MeterWindowS = 0.1;
+                    double maxGr = 0, lowLevel = 99, highLevel = -99;
+                    h.Run(10);
+                    for (int i = 0; i < 40; i++)
+                    {
+                        trig.Level = i % 2 == 0 ? -10 : -60;
+                        for (int k = 0; k < 30; k++)
+                        {
+                            h.Run(0.05);
+                            var st = h.St("game.exe");
+                            maxGr = Math.Max(maxGr, st.ActiveGr);
+                            if (st.AgcLevel.HasValue) { lowLevel = Math.Min(lowLevel, st.AgcLevel.Value); highLevel = Math.Max(highLevel, st.AgcLevel.Value); }
+                        }
+                    }
+                    trig.Level = -60; h.Run(10);
+                    double gain = h.St("game.exe").AgcGain;
+                    A.Less(maxGr, 28.5, "never grabs deeper than the ratio allows");
+                    trig.Level = -10; h.Run(2);
+                    double ducked = Db(vol.V);
+                    Console.WriteLine(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "      loudness seen {0:F1}..{1:F1} (true -20.0), gain {2:F1} (want -10.0), while ducked {3:F1} dB", lowLevel, highLevel, gain, ducked));
+                    A.Near(lowLevel, -20.0, 1.0, "never took the duck for a quieter game");
+                    A.Near(highLevel, -20.0, 1.0, "never took the return for a louder game");
+                    A.Near(gain, -10.0, 1.0, "normalize gain");
+                    double want = sty == "comp" ? -10 - 18 : -10 + Db(0.3);
+                    A.Near(ducked, want, 1.0, "total while ducked");
+                });
+            }
+            foreach (string style in new[] { "duck", "comp" })
+            {
+                string sty = style;
+                T("normalize never raises a ducked app, even with a wrong delay guess [" + sty + "]", () =>
+                {
+                    var h = new Harness(s =>
+                    {
+                        s.ActiveEnabled = true; s.ActiveStyle = sty; s.AgcEnabled = true; s.SmoothVolume = true; s.AgcGateDb = -50;
+                        s.ShortSoundIgnoreMs = 0; s.RestoreHoldMs = 300; s.DuckKneeDb = 0; s.DuckFadeMs = 300; s.RestoreFadeMs = 600;
+                    });
+                    var trig = h.Discord();
+                    h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -50; t.ActiveRatio = Dsp.LimiterRatio; t.ActivePercent = 5; t.AgcOn = true; t.AgcTarget = -30; });
+                    FakeMeter m;
+                    h.AddApp("Game.exe", 7, out m, volume: 1.0, sourceDb: -20, lag: 0.05, window: 0.1);
+                    h.FixedLatencyS = 0.5; h.MeterWindowS = 0.1;      // the duck correction is deliberately wrong
+                    h.Run(10);
+                    double before = h.St("game.exe").AgcLevel.Value;
+                    trig.Level = -10; h.Run(6);
+                    A.Near(h.St("game.exe").AgcLevel.Value, before, 0.3, "estimate left alone while ducked");
+                    A.Near(h.St("game.exe").AgcGain, -10.0, 0.5, "normalize did not move under the duck");
+                    for (int i = 0; i < 30; i++) { trig.Level = i % 3 == 2 ? -60 : -10; h.Run(1.5); }   // ducked two thirds of the time
+                    trig.Level = -60; h.Run(10);
+                    A.Near(h.St("game.exe").AgcLevel.Value, -20.0, 0.5, "followed the game's own loudness");
+                    A.Near(h.St("game.exe").AgcGain, -10.0, 0.5, "normalize gain");
+                });
+            }
+            T("our own slider at 0 or tiny", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 0; s.AgcEnabled = true; });
+                var trig = h.Discord(level: -20);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 4; t.AgcOn = true; });
+                var vol = h.AddApp("Game.exe", 5, sourceDb: -20);
+                foreach (double own in new[] { 0.0, 0.0005, 0.01, 1.0 }) { h.Scanner.Own = own; h.Run(2); }
+                sane(vol, "game");
+                int muted = h.DiagnosticLines.Count(l => l.Contains("OWN_MUTED"));
+                A.True(muted <= 2, "muted warning logged " + muted + " times");
+            });
+
+            int failed = 0;
+            foreach (var t in tests)
+            {
+                try
+                {
+                    t.Value();
+                    Console.WriteLine("ok    " + t.Key);
+                }
+                catch (Exception e)
+                {
+                    failed++;
+                    Console.WriteLine("FAIL  " + t.Key + ": " + (e is TestFailed ? e.Message : e.ToString()));
+                }
+                finally { Harness.Wipe(); }
+            }
+            Console.WriteLine();
+            Console.WriteLine(string.Format("{0} tests, {1} failed", tests.Count, failed));
+            return failed == 0 ? 0 : 1;
+        }
+    }
+}

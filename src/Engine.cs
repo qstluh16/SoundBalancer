@@ -1,0 +1,1269 @@
+﻿// The audio engine: measures apps, decides how much to duck/level them, sets volumes.
+// No UI code lives here. The window (MainForm) owns an AudioEngine subclass that supplies the hooks
+// (SetStatus, RequestSave, Schedule/Cancel). Tests drive the engine directly with fake sessions and meters.
+// Internally the ducking layer is called "active" and normalize "agc" (same names as the Python build, where it was
+// called auto level).
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+
+namespace SoundBalancer
+{
+    class AppState
+    {
+        public string Name;
+        public double ActiveGr, Gr, Input = AppInfo.MeterFloorDb;
+        public Ring History = new Ring(80), Trace = new Ring(40), Recent = new Ring(16);
+        public double DuckFactor = 1, FadeFrom = 1, FadeTo = 1, FadeStart, FadeDur, HeldGr;
+        public string FadeCurve = "linear";
+        public double AgcGain, Headroom, AgcFloor = -AppInfo.MaxGrDb, AgcCeiling;
+        public double? AgcLevel, LatEvent;                            // AgcLevel: normalize's loudness estimate (as at 100 %)
+        public double NormEnergy;                                     // the same estimate as energy (0: nothing heard yet)
+        public bool HeadroomKnown, OnMaster;
+        public double LatCooldown;
+        public double CompLevel = AppInfo.MeterFloorDb, CompOver;   // size-proportional: level judged and how far over
+        public double LastSeen;
+        public double SteadyLevel = AppInfo.MeterFloorDb;            // last level read while our gain was steady
+        public double DuckedAt = -1e9;                                // last time this app was ducked (normalize waits)
+    }
+
+    class OriginalVolume
+    {
+        public IVolume Vol;
+        public double Base;
+        public string Name, Persistent;
+        public int Pid;
+    }
+
+    class Ramp
+    {
+        public IVolume Vol;
+        public double Start, Target, T0, Dur, Written;
+        public bool Restore;
+    }
+
+    class TriggerTarget
+    {
+        public TriggerCfg Cfg;
+        public int Pid;            // 0 for the microphone
+        public ILevelSource Cap;
+        public TriggerTarget(TriggerCfg cfg, int pid, ILevelSource cap) { Cfg = cfg; Pid = pid; Cap = cap; }
+    }
+
+    class CfgEntry
+    {
+        public TargetCfg Cfg;
+        public bool Active, Agc;
+    }
+
+    class AudioEngine
+    {
+        public const int TickMs = 50;
+        const double ScanS = 0.3;            // look for new audio sessions this often
+        const double RampS = 0.045;          // smooth mode: glide to each tick's volume over this time
+        const int RampStepMs = 10;
+        const double DefaultLatencyS = 0.07;
+        const double RecheckS = 0.25;        // unchanged adjusted sessions: re-read the mixer this often
+        const double AppsRefreshS = 10.0, AppsRetryS = 3.0, FamilyRefreshS = 10.0;
+        const double PendingKeepS = 7 * 24 * 3600;
+        // normalize (Microsoft describes Windows' loudness equalization as "fast attack, slow decay"):
+        const double NormAttackTauS = 0.3;   // the loudness estimate follows a louder stretch this quickly
+        const double NormDownRate = 20.0;    // dB/s turning a louder app down
+        const double NormOffRate = 3.0;      // dB/s back to the user's own volume when switched off
+        /// <summary>dB/s raising a quieter app back up, for Windows' release-time scale 2 (short) … 7 (long).</summary>
+        public static double NormUpRate(int release) { return 5.0 * Math.Pow(2, AppInfo.DefaultRelease - Rel(release)); }
+        /// <summary>How quickly (time constant, s) the loudness estimate lets go of a louder stretch.</summary>
+        public static double NormDecayS(int release) { return 1.5 * Math.Pow(2, Rel(release) - AppInfo.DefaultRelease); }
+        static int Rel(int release) { return Math.Max(AppInfo.MinRelease, Math.Min(AppInfo.MaxRelease, release)); }
+
+        public Settings S;
+        public string RegPath;
+        public bool Running;
+        protected ISessionScanner scanner;
+        public List<WindowApp> Apps = new List<WindowApp>();
+        public Dictionary<string, string> AudioSessionNames = new Dictionary<string, string>();
+        public Dictionary<int, ILevelSource> Captures = new Dictionary<int, ILevelSource>();
+        public CaptureMeter MicCapture;
+        public List<TriggerTarget> TriggerTargets = new List<TriggerTarget>();
+        List<KeyValuePair<TriggerCfg, int>> triggerDesired = new List<KeyValuePair<TriggerCfg, int>>();
+        string triggerKey;
+        double appsAt = -1e9;
+        public HashSet<int> ProtectedPids = new HashSet<int>();
+        string familyKey;
+        double familyAt = -1e9;
+        public Dictionary<int, KeyValuePair<string, ILevelSource>> SelfCaptures = new Dictionary<int, KeyValuePair<string, ILevelSource>>();
+        public Dictionary<int, double> CaptureFailUntil = new Dictionary<int, double>();
+        public Dictionary<string, AppState> State = new Dictionary<string, AppState>();
+        bool gateLatched;
+        double? gateAboveSince, gateBelowSince;
+        public double GateLevel = AppInfo.MeterFloorDb;
+        public bool GateOn;          // ducking is on this tick (trigger above its threshold, or the return delay)
+        public double TriggerLevel = AppInfo.MeterFloorDb;
+        public Dictionary<string, double> TriggerReadings = new Dictionary<string, double>();
+        public double TriggerBoost, MasterBoost;
+        public IMasterVolume Master;
+        public double? MasterBaseDb, MasterLastDb;
+        public List<SessionEntry> SessionCache = new List<SessionEntry>();
+        public Dictionary<string, OriginalVolume> OriginalVolumes = new Dictionary<string, OriginalVolume>();
+        Dictionary<string, double> lastSet = new Dictionary<string, double>();
+        Dictionary<string, double> lastFactor = new Dictionary<string, double>();
+        Dictionary<string, double> lastCheck = new Dictionary<string, double>();
+        Dictionary<string, KeyValuePair<double, double>> baseCache = new Dictionary<string, KeyValuePair<double, double>>();
+        HashSet<string> activeTouched = new HashSet<string>();
+        public Dictionary<string, Ramp> Ramps = new Dictionary<string, Ramp>();
+        object rampJob;
+        List<Dictionary<string, object>> recoveryJournal;
+        public List<Dictionary<string, object>> PendingRestore = new List<Dictionary<string, object>>();
+        readonly HashSet<string> loggedSessions = new HashSet<string>();
+        readonly Queue<string> loggedOrder = new Queue<string>();
+        public readonly List<string> DiagnosticLines = new List<string>();
+        public double NextScan;
+        public double OwnGainDb;
+        bool ownMuted;
+        const double ForgetAppS = 60.0;      // an app gone this long is forgotten (a quick restart keeps its state)
+        public double MeterWindowS = LoudnessCapture.MeterWindowS;
+        public double? FixedLatencyS;
+        public LatencyEstimator Latency;
+
+        // ── hooks ──
+        public virtual double Now() { return Clock.Now; }
+        public virtual void SetStatus(string text) { }
+        public virtual void RequestSave() { }
+        protected virtual object Schedule(int ms, Action action) { return null; }
+        protected virtual void Cancel(object job) { }
+
+        public void InitEngine(Settings settings, string regPath = null)
+        {
+            S = settings;
+            RegPath = regPath;
+            recoveryJournal = Config.LoadJournal(regPath);
+            bool learned = S.LatencySamples > 0;
+            Latency = new LatencyEstimator(MeterWindowS, learned ? S.LatencyMs / 1000.0 : DefaultLatency(), S.LatencySamples);
+        }
+
+        // ── lifecycle ──
+        public void Begin()
+        {
+            State.Clear();
+            ResetGate();
+            NextScan = 0.0;
+            triggerKey = null;
+            loggedSessions.Clear();
+            loggedOrder.Clear();
+            Running = true;
+        }
+
+        public void End()
+        {
+            Running = false;
+            StopAllCaptures();
+            FinishRestore();
+            State.Clear();
+        }
+
+        public virtual ISessionScanner GetScanner()
+        {
+            if (scanner == null) scanner = new SessionScanner();
+            return scanner;
+        }
+
+        public void ReleaseScanner()
+        {
+            var real = scanner as SessionScanner;
+            if (real != null) real.Close();
+            scanner = null;
+        }
+
+        public bool AnyFeatureOn() { return S.ActiveEnabled || S.AgcEnabled; }
+
+        public string LevelUnit() { return S.MeasureMode == "lufs" ? "LUFS" : "dB"; }
+
+        // ── latency ──
+        public double DefaultLatency() { return DefaultLatencyS + (S.SmoothVolume ? RampS / 2 : 0.0); }
+
+        public double LatencyS()
+        {
+            if (FixedLatencyS.HasValue) return FixedLatencyS.Value;
+            return Latency.Learned > 0 ? Latency.LatencyS : DefaultLatency();
+        }
+
+        void LearnLatency(double lagS)
+        {
+            double value = Latency.Add(lagS);
+            int ms = (int)Math.Round(value * 1000, MidpointRounding.ToEven);
+            WriteDiagnostic("LATENCY", string.Format("measured {0:F0} ms -> using {1} ms ({2} samples)", lagS * 1000, ms, Latency.Learned));
+            if (Math.Abs(ms - S.LatencyMs) >= 5 || S.LatencySamples == 0)
+            {
+                S.LatencyMs = ms;
+                S.LatencySamples = Math.Min(1000, Latency.Learned);
+                RequestSave();
+            }
+        }
+
+        public void ResetLatency()
+        {
+            S.LatencyMs = 0;
+            S.LatencySamples = 0;
+            Latency = new LatencyEstimator(MeterWindowS, DefaultLatency(), 0);
+        }
+
+        // ── recovery journal ──
+        public void SaveRecoveryJournal()
+        {
+            double now = Clock.UnixNow;
+            var items = new List<Dictionary<string, object>>();
+            foreach (var kv in OriginalVolumes)
+            {
+                items.Add(new Dictionary<string, object> {
+                    { "instance_id", kv.Key }, { "process_name", kv.Value.Name }, { "persistent_id", kv.Value.Persistent },
+                    { "volume", kv.Value.Base }, { "saved_at", now } });
+            }
+            if (Master != null && MasterLastDb.HasValue && MasterBaseDb.HasValue)
+                items.Add(new Dictionary<string, object> { { "master_device", Master.DeviceId }, { "master_db", MasterBaseDb.Value }, { "saved_at", now } });
+            items.AddRange(PendingRestore);
+            Config.WriteJournal(items, RegPath);
+        }
+
+        static string JStr(Dictionary<string, object> d, string k)
+        {
+            object v;
+            return d.TryGetValue(k, out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : "";
+        }
+
+        static double JNum(Dictionary<string, object> d, string k, double fallback)
+        {
+            object v;
+            double x;
+            return d.TryGetValue(k, out v) && Config.TryDouble(v, out x) ? x : fallback;
+        }
+
+        int MatchJournal(List<Dictionary<string, object>> items, SessionEntry sess)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (AppInfo.Fold(JStr(item, "process_name")) == sess.Ncf &&
+                    (JStr(item, "instance_id") == sess.Sid || JStr(item, "persistent_id") == sess.Persistent))
+                    return i;
+            }
+            return -1;
+        }
+
+        /// <summary>Put back volumes a previous run (or a vanished device) left lowered. Returns how many.</summary>
+        public int RecoverInterruptedVolumes()
+        {
+            double now = Clock.UnixNow;
+            double cutoff = now - PendingKeepS;
+            var remaining = recoveryJournal.Where(i => JNum(i, "saved_at", now) >= cutoff).ToList();
+            foreach (var item in remaining.Where(i => i.ContainsKey("master_db")).ToList())
+            {
+                remaining.Remove(item);
+                try
+                {
+                    var master = MasterFactory();
+                    if (master.DeviceId == JStr(item, "master_device"))
+                    {
+                        master.SetDb(JNum(item, "master_db", 0));
+                        WriteDiagnostic("RECOVER", string.Format(CultureInfo.InvariantCulture, "master volume {0:F1} dB", JNum(item, "master_db", 0)));
+                    }
+                }
+                catch { }
+            }
+            if (remaining.Count == 0)
+            {
+                recoveryJournal = new List<Dictionary<string, object>>();
+                return 0;
+            }
+            List<SessionEntry> sessions;
+            try { sessions = GetScanner().Scan(); }
+            catch { return 0; }
+            int recovered = 0;
+            foreach (var sess in sessions)
+            {
+                int index = MatchJournal(remaining, sess);
+                if (index < 0) continue;
+                var item = remaining[index];
+                remaining.RemoveAt(index);
+                try
+                {
+                    sess.Vol.Set((float)JNum(item, "volume", 1.0));
+                    recovered++;
+                    WriteDiagnostic("RECOVER", string.Format(CultureInfo.InvariantCulture, "app='{0}' volume={1:F4}", sess.Name, JNum(item, "volume", 1.0)));
+                }
+                catch { remaining.Add(item); }
+            }
+            recoveryJournal = new List<Dictionary<string, object>>();
+            foreach (var item in remaining)
+            {
+                var copy = new Dictionary<string, object>(item);
+                if (!copy.ContainsKey("saved_at")) copy["saved_at"] = now;
+                PendingRestore.Add(copy);
+            }
+            SaveRecoveryJournal();
+            return recovered;
+        }
+
+        // ── captures ──
+        public virtual ILevelSource MakeCapture(int pid)
+        {
+            var capture = new LoudnessCapture(pid, S.MeasureMode);
+            capture.Start();
+            return capture;
+        }
+
+        /// <summary>A capture's level, corrected for our own mixer volume (process-loopback captures run inside
+        /// this program's own audio session, so our slider scales every reading). The microphone is not affected.</summary>
+        public double ReadLevel(ILevelSource capture)
+        {
+            double level = capture.LevelDb;
+            if (double.IsNaN(level)) return AppInfo.MeterFloorDb;       // a broken buffer is not a sound
+            if (level <= AppInfo.MeterFloorDb + 0.5 || !capture.IsProcess || OwnGainDb > -0.05) return level;
+            return Math.Min(12.0, level - OwnGainDb);
+        }
+
+        /// <summary>An app's own level, below the −60 floor where the capture can (DeepFloorDb = silence).</summary>
+        double ReadOwnLevel(ILevelSource capture)
+        {
+            var deep = capture as IDeepLevel;
+            if (deep == null)
+            {
+                double l = ReadLevel(capture);
+                return l <= AppInfo.MeterFloorDb + 0.5 ? KWeightedMeter.DeepFloorDb : l;
+            }
+            double level = deep.DeepLevelDb;
+            if (double.IsNaN(level)) return KWeightedMeter.DeepFloorDb;
+            if (level <= KWeightedMeter.DeepFloorDb + 0.5 || !capture.IsProcess || OwnGainDb > -0.05) return level;
+            return Math.Min(12.0, level - OwnGainDb);
+        }
+
+        public void StopAllCaptures()
+        {
+            foreach (var c in Captures.Values) { try { c.Stop(); } catch { } }
+            foreach (var c in SelfCaptures.Values) { try { c.Value.Stop(); } catch { } }
+            if (MicCapture != null) { try { MicCapture.Stop(); } catch { } MicCapture = null; }
+            Captures.Clear();
+            SelfCaptures.Clear();
+            CaptureFailUntil.Clear();
+            TriggerTargets = new List<TriggerTarget>();
+            triggerDesired = new List<KeyValuePair<TriggerCfg, int>>();
+            ProtectedPids = new HashSet<int>();
+            familyKey = null;
+        }
+
+        void StopTriggerCaptures()
+        {
+            foreach (var c in Captures.Values) { try { c.Stop(); } catch { } }
+            if (MicCapture != null) { try { MicCapture.Stop(); } catch { } MicCapture = null; }
+            Captures.Clear();
+            TriggerTargets = new List<TriggerTarget>();
+            triggerDesired = new List<KeyValuePair<TriggerCfg, int>>();
+            ProtectedPids = new HashSet<int>();
+            familyKey = null;
+        }
+
+        /// <summary>Windows (for the trigger app list) and audio session names (for the target list).</summary>
+        public void RefreshAppLists()
+        {
+            Apps = Processes.WindowedApps();
+            appsAt = Now();
+            List<SessionEntry> sessions;
+            if (!Running)
+            {
+                try { sessions = GetScanner().Scan(); }
+                catch { sessions = new List<SessionEntry>(); }
+            }
+            else sessions = SessionCache;
+            AudioSessionNames = new Dictionary<string, string>();
+            foreach (var s in sessions) AudioSessionNames[s.Ncf] = s.Name;
+        }
+
+        List<KeyValuePair<TriggerCfg, int>> DesiredTriggers(double now)
+        {
+            var triggers = S.TriggerApps.Where(c => c.Name != AppInfo.MicName).ToList();
+            string key = string.Join("\u0001", triggers.Select(c => AppInfo.Fold(c.Name) + "\u0002" + AppInfo.Fold(c.Title)));
+            var matched = new HashSet<TriggerCfg>(triggerDesired.Where(d => Processes.PidAlive(d.Value, d.Key.Name)).Select(d => d.Key));
+            bool missing = triggers.Any(c => !matched.Contains(c));
+            bool due = now - appsAt >= AppsRefreshS || (missing && now - appsAt >= AppsRetryS);
+            if (key != triggerKey || due)
+            {
+                triggerKey = key;
+                Apps = Processes.WindowedApps();
+                appsAt = now;
+                var desired = new List<KeyValuePair<TriggerCfg, int>>();
+                var used = new HashSet<int>();
+                foreach (var cfg in triggers)
+                {
+                    var matching = Apps.Where(a => string.Equals(a.Name, cfg.Name, StringComparison.OrdinalIgnoreCase)).ToList();
+                    var selected = matching.FirstOrDefault(m => string.Equals(m.Title, cfg.Title, StringComparison.OrdinalIgnoreCase))
+                                   ?? matching.FirstOrDefault();
+                    if (selected != null && used.Add(selected.Pid)) desired.Add(new KeyValuePair<TriggerCfg, int>(cfg, selected.Pid));
+                }
+                triggerDesired = desired;
+            }
+            return triggerDesired;
+        }
+
+        public virtual void SyncTriggerCaptures(double now)
+        {
+            var desired = DesiredTriggers(now);
+            var desiredPids = new HashSet<int>(desired.Select(d => d.Value));
+            foreach (int pid in Captures.Keys.ToList())
+            {
+                if (desiredPids.Contains(pid)) continue;
+                try { Captures[pid].Stop(); } catch { }
+                Captures.Remove(pid);
+            }
+            var current = new List<TriggerTarget>();
+            var micCfg = S.TriggerApps.FirstOrDefault(c => c.Name == AppInfo.MicName);
+            if (micCfg == null)
+            {
+                if (MicCapture != null) { MicCapture.Stop(); MicCapture = null; }
+            }
+            else
+            {
+                // read the meters of apps that are recording (e.g. Discord in a call); never open the mic ourselves
+                if (MicCapture == null) MicCapture = new CaptureMeter();
+                current.Add(new TriggerTarget(micCfg, 0, MicCapture));
+            }
+            foreach (var d in desired)
+            {
+                int pid = d.Value;
+                ILevelSource capture;
+                Captures.TryGetValue(pid, out capture);
+                if (capture != null && !capture.Alive) { Captures.Remove(pid); capture = null; }
+                if (capture == null)
+                {
+                    double until;
+                    if (CaptureFailUntil.TryGetValue(pid, out until) && until > now) continue;
+                    try { capture = MakeCapture(pid); }
+                    catch (Exception e)
+                    {
+                        CaptureFailUntil[pid] = now + 5.0;
+                        WriteDiagnostic("CAPTURE_FAIL", "trigger pid=" + pid + " " + e.Message);
+                        continue;
+                    }
+                    Captures[pid] = capture;
+                }
+                current.Add(new TriggerTarget(d.Key, pid, capture));
+            }
+            TriggerTargets = current;
+            RefreshProtectedPids(now);
+        }
+
+        /// <summary>Trigger apps and their process family are never ducked. Re-walked only when they change.</summary>
+        public virtual void RefreshProtectedPids(double now)
+        {
+            var pids = TriggerTargets.Where(t => t.Pid != 0).Select(t => t.Pid).OrderBy(p => p).ToList();
+            string key = string.Join(",", pids);
+            if (key == familyKey && now - familyAt < FamilyRefreshS) return;
+            familyKey = key;
+            familyAt = now;
+            ProtectedPids = pids.Count > 0 ? Processes.Family(pids) : new HashSet<int>();
+        }
+
+        public virtual void SyncSelfCaptures(HashSet<string> wantedNames)
+        {
+            double now = Now();
+            var wanted = new Dictionary<int, string>();
+            foreach (var sess in SessionCache)
+                if (wantedNames.Contains(sess.Ncf) && !wanted.ContainsKey(sess.Pid)) wanted[sess.Pid] = sess.Ncf;
+            foreach (int pid in SelfCaptures.Keys.ToList())
+            {
+                if (wanted.ContainsKey(pid) && SelfCaptures[pid].Value.Alive) continue;
+                try { SelfCaptures[pid].Value.Stop(); } catch { }
+                SelfCaptures.Remove(pid);
+            }
+            foreach (var kv in wanted)
+            {
+                double until;
+                if (SelfCaptures.ContainsKey(kv.Key) || (CaptureFailUntil.TryGetValue(kv.Key, out until) && until > now)) continue;
+                try { SelfCaptures[kv.Key] = new KeyValuePair<string, ILevelSource>(kv.Value, MakeCapture(kv.Key)); }
+                catch (Exception e)
+                {
+                    CaptureFailUntil[kv.Key] = now + 5.0;
+                    WriteDiagnostic("CAPTURE_FAIL", "pid=" + kv.Key + " app='" + kv.Value + "' " + e.Message);
+                }
+            }
+        }
+
+        // ── sessions ──
+        public void ScanSessions()
+        {
+            var sc = GetScanner();
+            var cache = sc.Scan();
+            var seenBefore = new HashSet<string>(SessionCache.Select(x => x.Sid));
+            SessionCache = cache;
+            double? own = sc.OwnVolume;
+            if (own.HasValue)
+            {
+                bool muted = own.Value <= 0.001;
+                OwnGainDb = muted ? -AppInfo.MaxGrDb : Math.Max(-AppInfo.MaxGrDb, 20.0 * Math.Log10(Math.Min(1.0, own.Value)));
+                if (muted && !ownMuted) WriteDiagnostic("OWN_MUTED", "this program is muted in the volume mixer: nothing can be measured");
+                ownMuted = muted;
+            }
+            AudioSessionNames = new Dictionary<string, string>();
+            foreach (var s in cache) AudioSessionNames[s.Ncf] = s.Name;
+            var live = new HashSet<string>(cache.Select(s => s.Sid));
+            bool dirty = false;
+            foreach (string sid in OriginalVolumes.Keys.Where(k => !live.Contains(k)).ToList())
+            {
+                // The session vanished while lowered: the app closed, or its device was switched/unplugged.
+                var entry = OriginalVolumes[sid];
+                OriginalVolumes.Remove(sid);
+                double target = RestoreTarget(sid, entry.Base);
+                bool restored;
+                try { entry.Vol.Set((float)target); restored = true; }
+                catch { restored = false; }
+                // Windows keeps an app's volume for its next start (per device), but a volume set after the app has
+                // closed is accepted without an error and not kept: the app would open lowered, and the next duck
+                // would take that as its original (the volume shrank a little more every time). So always put it
+                // back once more when the app (or the device) comes back.
+                AddPending(sid, entry.Name, entry.Persistent, target);
+                WriteSessionDiagnostic("VANISHED", entry.Pid, entry.Name, sid, target, restored ? "restored, kept until it opens again" : "pending");
+                lastSet.Remove(sid);
+                lastFactor.Remove(sid);
+                lastCheck.Remove(sid);
+                Ramps.Remove(sid);
+                activeTouched.Remove(sid);
+                dirty = true;
+            }
+            if (PendingRestore.Count > 0)
+            {
+                foreach (var sess in cache)
+                {
+                    // only a session that just appeared: an app that opened again (or a device that came back),
+                    // never another session of the same app that kept running
+                    if (OriginalVolumes.ContainsKey(sess.Sid) || seenBefore.Contains(sess.Sid)) continue;
+                    int index = MatchJournal(PendingRestore, sess);
+                    if (index < 0) continue;
+                    var item = PendingRestore[index];
+                    PendingRestore.RemoveAt(index);
+                    try
+                    {
+                        sess.Vol.Set((float)JNum(item, "volume", 1.0));
+                        WriteSessionDiagnostic("RECOVER", sess.Pid, sess.Name, sess.Sid, JNum(item, "volume", 1.0), "came back");
+                    }
+                    catch { PendingRestore.Add(item); }
+                    dirty = true;
+                }
+            }
+            foreach (string sid in baseCache.Keys.Where(k => !live.Contains(k)).ToList()) baseCache.Remove(sid);
+            if (dirty) SaveRecoveryJournal();
+        }
+
+        /// <summary>Returns the app's config with allowed flags, or null when the app is never touched.</summary>
+        public CfgEntry ConfigFor(string ncf, Dictionary<string, TargetCfg> listed, HashSet<string> excluded, HashSet<string> triggerNames)
+        {
+            if (AppInfo.SystemProcesses.Contains(ncf) || AppInfo.IsSelfApp(ncf)) return null;
+            TargetCfg cfg;
+            if (!listed.TryGetValue(ncf, out cfg))
+            {
+                if (excluded.Contains(ncf) || triggerNames.Contains(ncf)) return null;
+                cfg = S.DefaultTarget;
+            }
+            bool active = S.ActiveEnabled && cfg.ActiveOn && !triggerNames.Contains(ncf);
+            bool agc = S.AgcEnabled && cfg.AgcOn;
+            if (!active && !agc) return null;
+            return new CfgEntry { Cfg = cfg, Active = active, Agc = agc };
+        }
+
+        // ── per-app layers ──
+        /// <summary>Normalize, like Windows' loudness equalization but per app: each app is kept near its target
+        /// loudness. Its loudness as it would be at 100 % is followed all the time (rising quickly when it gets louder,
+        /// letting go slowly: the release time) and the volume is set to bring it to the target: turned down quickly,
+        /// raised slowly. Silence and readings that can't be trusted (our own gain moving, or the app ducked) leave the
+        /// estimate alone, so a pause never raises the volume and a duck is never taken for a quieter app.
+        /// The gain is relative to the user's own volume (headroom = room up to 100 %).</summary>
+        double AgcGain(AppState st, TargetCfg cfg, bool allowed, double levelIn, bool trusted, double dt)
+        {
+            double gain = st.AgcGain;
+            if (!allowed)
+            {
+                st.AgcLevel = null;
+                st.NormEnergy = 0.0;
+                double value = gain + Math.Max(-NormOffRate * dt, Math.Min(NormOffRate * dt, -gain));
+                return Math.Abs(value) < 0.02 ? 0.0 : value;
+            }
+            double atFull = levelIn + st.Headroom;          // as if its slider were at 100 %: the slider changes nothing
+            if (trusted && st.HeadroomKnown && levelIn > AppInfo.MeterFloorDb && atFull > S.AgcGateDb)
+            {
+                double energy = Math.Pow(10, atFull / 10.0);
+                if (st.NormEnergy <= 0.0) st.NormEnergy = energy;
+                else
+                {
+                    double tau = energy > st.NormEnergy ? NormAttackTauS : NormDecayS(S.AgcRelease);
+                    st.NormEnergy += (energy - st.NormEnergy) * (1.0 - Math.Exp(-dt / tau));
+                }
+            }
+            if (st.NormEnergy <= 0.0)
+            {
+                st.AgcLevel = null;
+                return Math.Min(gain, st.AgcCeiling);          // nothing heard yet: leave the volume alone
+            }
+            double level = 10.0 * Math.Log10(st.NormEnergy);
+            st.AgcLevel = level;
+            double desired = Math.Max(st.AgcFloor, Math.Min(st.AgcCeiling, cfg.AgcTarget - level + st.Headroom));
+            return gain + Math.Max(-NormDownRate * dt, Math.Min(NormUpRate(S.AgcRelease) * dt, desired - gain));
+        }
+
+        void ResetGate()
+        {
+            gateLatched = false;
+            gateAboveSince = gateBelowSince = null;
+            GateLevel = AppInfo.MeterFloorDb;
+        }
+
+        /// <summary>Ducking trigger: on while any trigger app is above its own threshold (short sounds ignored,
+        /// held for RestoreHoldMs after everything dropped below).</summary>
+        void UpdateGate(double now, out bool latched, out bool holding)
+        {
+            bool above = false;
+            double level = AppInfo.MeterFloorDb;
+            var readings = new Dictionary<string, double>();
+            foreach (var t in TriggerTargets)
+            {
+                double value;
+                try { value = ReadLevel(t.Cap); }
+                catch { continue; }
+                if (t.Pid != 0 && value > AppInfo.MeterFloorDb + 0.5)
+                    value += MasterBoost - TriggerBoost;   // judge the trigger app's own level (undo our boosts)
+                string key = AppInfo.Fold(t.Cfg.Name);
+                double prev;
+                readings[key] = readings.TryGetValue(key, out prev) ? Math.Max(prev, value) : Math.Max(AppInfo.MeterFloorDb, value);
+                level = Math.Max(level, value);
+                if (value > t.Cfg.Threshold) above = true;
+            }
+            TriggerReadings = readings;
+            GateLevel = level;
+            if (above)
+            {
+                if (!gateAboveSince.HasValue) gateAboveSince = now;
+                // already ducking: any sound restarts the return delay (choppy speech must not let go mid-sentence;
+                // the short-sound filter is only for starting)
+                if (gateLatched) gateBelowSince = null;
+                if (now - gateAboveSince.Value >= S.ShortSoundIgnoreMs / 1000.0)
+                {
+                    gateLatched = true;
+                    gateBelowSince = null;
+                }
+            }
+            else
+            {
+                gateAboveSince = null;
+                if (gateLatched)
+                {
+                    if (!gateBelowSince.HasValue) gateBelowSince = now;
+                    if (now - gateBelowSince.Value >= S.RestoreHoldMs / 1000.0)
+                    {
+                        gateLatched = false;
+                        gateBelowSince = null;
+                    }
+                }
+            }
+            latched = gateLatched;
+            holding = gateLatched && gateBelowSince.HasValue;
+        }
+
+        const double FadeSpanDb = 40.0;      // volume % fades move through this range; below it is inaudible anyway
+        const double CompPeakS = 0.5;        // size-proportional: judge the app by its loudest moment this recently
+        const double SpreadMarginS = 0.25;   // latency error + volume glide allowed for when checking a reading (an app heard 0.2 s later than the learned delay misread ducked sound as loud at 0.12)
+        const double SpreadMaxDb = 3.0;      // readings taken while our gain moved more than this are not trusted
+
+        /// <summary>Attack / release settings are "time to (almost) get there": a one-pole filter is 95 % done
+        /// after three time constants.</summary>
+        static double Reach(int ms) { return ms / 1000.0 / 3.0; }
+
+        static double FadeDb(double factor) { return Math.Min(FadeSpanDb, Dsp.GrFromFactor(factor)); }
+
+        /// <summary>Volume % ducking: while the trigger is on, go to the app's percent (with fades).
+        /// The fade and its curve run in dB, which is how loudness is heard: interpolating the raw volume made
+        /// every curve sound much the same (most of the audible change bunched up at one end).</summary>
+        double ActiveDuck(AppState st, TargetCfg cfg, bool latched, double now)
+        {
+            double target = latched ? cfg.ActivePercent / 100.0 : 1.0;
+            if (Math.Abs(target - st.FadeTo) > 1e-9)
+            {
+                // a new ramp starts from wherever the volume is now, so nothing jumps
+                st.FadeFrom = st.DuckFactor;
+                st.FadeTo = target;
+                st.FadeStart = now;
+                bool goingDown = target < st.DuckFactor;
+                st.FadeDur = (goingDown ? S.DuckFadeMs : S.RestoreFadeMs) / 1000.0;
+                st.FadeCurve = goingDown ? S.DuckAttackCurve : S.DuckReleaseCurve;
+            }
+            double elapsed = st.FadeDur > 0 ? (now - st.FadeStart) / st.FadeDur : 1.0;
+            if (elapsed >= 1.0) st.DuckFactor = st.FadeTo;
+            else
+            {
+                double fromDb = FadeDb(st.FadeFrom), toDb = FadeDb(st.FadeTo);
+                double gr = fromDb + (toDb - fromDb) * Dsp.Ease(elapsed, st.FadeCurve);
+                st.DuckFactor = Math.Pow(10, -gr / 20.0);
+            }
+            return st.DuckFactor >= 0.9995 ? 0.0 : Dsp.GrFromFactor(st.DuckFactor);
+        }
+
+        /// <summary>Size-proportional ducking: while the trigger is on, the part of this app's own sound above its
+        /// threshold is reduced by its ratio (soft knee). During the return delay the floor is held.
+        /// The app is judged by its loudest moment of the last CompPeakS: its level is only known after the meter
+        /// has heard it, so reacting to each new burst let the start of every burst through before it was reduced.</summary>
+        double ActiveComp(AppState st, TargetCfg cfg, bool latched, bool holding, double levelIn, double now, double dt, double attackS, double releaseS)
+        {
+            st.Recent.Push(now, levelIn);
+            if (!latched)
+            {
+                st.HeldGr = 0.0;
+                return Dsp.Smooth(st.ActiveGr, 0.0, dt, attackS, releaseS);
+            }
+            double peak = levelIn;
+            foreach (var p in st.Recent) if (now - p.T <= CompPeakS) peak = Math.Max(peak, p.V);
+            st.CompLevel = peak;                              // shown on the app's row
+            st.CompOver = peak - cfg.ActiveThreshold;
+            // the app's minimum volume: never reduced by more than this (0 % = no floor)
+            double cap = cfg.ActiveMinPercent > 0 ? Dsp.GrFromFactor(cfg.ActiveMinPercent / 100.0) : AppInfo.MaxGrDb;
+            double target = Math.Min(cap, Dsp.KneeGainReduction(peak, cfg.ActiveThreshold, cfg.ActiveRatio, S.DuckKneeDb));
+            if (holding)
+            {
+                if (st.HeldGr <= 0.0) st.HeldGr = Math.Max(st.ActiveGr, 1e-6);
+                st.HeldGr = Math.Min(cap, st.HeldGr);
+                if (target <= st.HeldGr) return st.HeldGr;
+            }
+            else st.HeldGr = 0.0;
+            return Math.Min(cap, Dsp.Smooth(st.ActiveGr, target, dt, attackS, releaseS));
+        }
+
+        static void ReleaseActive(AppState st)
+        {
+            st.DuckFactor = st.FadeFrom = st.FadeTo = 1.0;
+            st.FadeDur = 0.0;
+            st.HeldGr = 0.0;
+        }
+
+        /// <summary>Feed natural volume steps to the latency estimator.</summary>
+        void TrackLatency(AppState st, double level, double now)
+        {
+            if (level <= AppInfo.MeterFloorDb + 6)
+            {
+                st.Trace.Clear();
+                st.LatEvent = null;
+                return;
+            }
+            st.Trace.Push(now, level);
+            var history = st.History;
+            if (!st.LatEvent.HasValue)
+            {
+                if (now >= st.LatCooldown && history.Count > 3 && Math.Abs(history.Last.V - Dsp.GainAt(history, now - 0.15)) >= 3.0)
+                    st.LatEvent = now;
+                return;
+            }
+            if (now - st.LatEvent.Value < 0.6) return;
+            double evt = st.LatEvent.Value;
+            st.LatEvent = null;
+            st.LatCooldown = now + 2.0;
+            var segment = st.Trace.Where(p => evt - 0.4 <= p.T && p.T <= evt + 0.6).ToList();
+            if (!FixedLatencyS.HasValue)
+            {
+                double? lag = Latency.Analyze(segment, history.ToList());
+                if (lag.HasValue) LearnLatency(lag.Value);
+            }
+        }
+
+        // ── boost past 100 % (raise the master, take it back off every other app) ──
+        public virtual IMasterVolume MasterFactory() { return new MasterVolume(); }
+
+        double MasterRoom()
+        {
+            if (!S.AgcMasterBoost)
+            {
+                if (Master != null) ReleaseMaster();
+                return 0.0;
+            }
+            string def = scanner != null ? scanner.DefaultDevice : null;
+            if (Master != null && !string.IsNullOrEmpty(def) && def != Master.DeviceId) ReleaseMaster();   // output switched
+            if (Master == null)
+            {
+                try { Master = MasterFactory(); }
+                catch (Exception e) { WriteDiagnostic("MASTER_FAIL", e.Message); return 0.0; }
+            }
+            double current;
+            try { current = Master.GetDb(); }
+            catch { ReleaseMaster(); return 0.0; }
+            if (!MasterLastDb.HasValue) MasterBaseDb = current;                       // not raised: follow the user's master
+            else if (Math.Abs(current - MasterLastDb.Value) > 0.5)
+            {
+                MasterBaseDb = current - MasterBoost;                                  // the user moved it: new base
+                MasterLastDb = current;
+            }
+            return Math.Max(0.0, Math.Min(S.AgcMasterBoostMaxDb, Master.MaxDb - MasterBaseDb.Value));
+        }
+
+        void UpdateMaster(double room)
+        {
+            if (Master == null) return;
+            double need = 0.0;
+            foreach (var st in State.Values)
+                if (st.OnMaster) need = Math.Max(need, st.AgcGain - st.Headroom);
+            double target = Math.Max(0.0, Math.Min(room, need));
+            if (target < 0.05) target = 0.0;
+            if (Math.Abs(target - MasterBoost) < 0.05 && !(target == 0.0 && MasterBoost > 0)) return;
+            MasterBoost = target;
+            try
+            {
+                if (target == 0.0)
+                {
+                    if (MasterLastDb.HasValue) Master.SetDb(MasterBaseDb.Value);
+                    MasterLastDb = null;
+                }
+                else
+                {
+                    MasterLastDb = MasterBaseDb.Value + target;
+                    Master.SetDb(MasterLastDb.Value);
+                }
+            }
+            catch (Exception e) { WriteDiagnostic("MASTER_FAIL", e.Message); }
+            SaveRecoveryJournal();
+        }
+
+        void ReleaseMaster()
+        {
+            if (Master != null && MasterLastDb.HasValue && MasterBaseDb.HasValue)
+            {
+                try { Master.SetDb(MasterBaseDb.Value); } catch { }
+            }
+            Master = null;
+            MasterBoost = 0.0;
+            MasterBaseDb = MasterLastDb = null;
+        }
+
+        // ── the tick ──
+        public void Tick(double now, double dt)
+        {
+            var listed = new Dictionary<string, TargetCfg>();
+            foreach (var a in S.TargetApps) listed[AppInfo.Fold(a.Name)] = a;
+            var excluded = new HashSet<string>(S.ExcludedProcessNames.Select(AppInfo.Fold));
+            var triggerNames = new HashSet<string>(S.TriggerApps.Select(a => AppInfo.Fold(a.Name)));
+            bool activeOn = S.ActiveEnabled && S.TriggerApps.Count > 0;
+            bool agcOn = S.AgcEnabled;
+
+            bool scanning = now >= NextScan;
+            if (scanning)
+            {
+                // a failed scan (audio service restarting, device switching) keeps the last list for this tick:
+                // throwing here made the window restore every volume and duck again, which was heard as pumping
+                try { ScanSessions(); }
+                catch (Exception e) { WriteDiagnostic("SCAN_FAIL", e.Message); }
+                if (activeOn)
+                {
+                    try { SyncTriggerCaptures(now); }
+                    catch (Exception e) { WriteDiagnostic("TRIGGER_SYNC", e.Message); }
+                }
+                else if (Captures.Count > 0 || MicCapture != null) StopTriggerCaptures();
+            }
+            var names = new List<KeyValuePair<string, string>>();
+            var nameSet = new HashSet<string>();
+            foreach (var sess in SessionCache)
+                if (nameSet.Add(sess.Ncf)) names.Add(new KeyValuePair<string, string>(sess.Ncf, sess.Name));
+            foreach (var kv in listed)
+                if (nameSet.Add(kv.Key)) names.Add(new KeyValuePair<string, string>(kv.Key, kv.Value.Name));
+            var configs = new Dictionary<string, CfgEntry>();
+            foreach (var kv in names) configs[kv.Key] = ConfigFor(kv.Key, listed, excluded, triggerNames);
+            string style = S.ActiveStyle;
+            if (scanning)
+            {
+                // own-level measurement: needed by ducking (shown on the meter in volume-% mode) and by normalize
+                var wanted = new HashSet<string>(configs.Where(c => c.Value != null &&
+                    ((c.Value.Active && activeOn) || (c.Value.Agc && agcOn))).Select(c => c.Key));
+                SyncSelfCaptures(wanted);
+                NextScan = now + ScanS;
+            }
+
+            bool latched = false, holding = false;
+            if (activeOn) UpdateGate(now, out latched, out holding);
+            else ResetGate();
+            double triggerLevel = GateLevel;
+            TriggerLevel = triggerLevel;
+            double aAttack = Reach(S.ActiveAttackMs), aRelease = Reach(S.ActiveReleaseMs);
+            double boostTarget = (activeOn && latched) ? S.DuckTriggerBoostDb : 0.0;
+            TriggerBoost = Dsp.Smooth(TriggerBoost, boostTarget, dt, aAttack, aRelease);
+            double masterRoom = agcOn ? MasterRoom() : 0.0;
+            var measured = new Dictionary<string, double>();
+            foreach (var kv in SelfCaptures.Values)
+            {
+                double level;
+                try { level = ReadOwnLevel(kv.Value); }
+                catch { level = KWeightedMeter.DeepFloorDb; }
+                double prev;
+                measured[kv.Key] = measured.TryGetValue(kv.Key, out prev) ? Math.Max(prev, level) : level;
+            }
+
+            double lag = LatencyS();
+            foreach (var kv in names)
+            {
+                string ncf = kv.Key;
+                CfgEntry entry;
+                configs.TryGetValue(ncf, out entry);
+                AppState st;
+                if (!State.TryGetValue(ncf, out st))
+                {
+                    if (entry == null) continue;
+                    st = State[ncf] = new AppState { Name = kv.Value };
+                }
+                TargetCfg cfg = entry != null ? entry.Cfg : null;
+                bool activeAllowed = entry != null && entry.Active;
+                bool agcAllowed = entry != null && entry.Agc;
+
+                // this app's own level: the meter is post-fader, so take off the gain that was in force for the
+                // stretch of sound the meter is showing (delay + averaging window)
+                double levelRaw;
+                bool hasLevel = measured.TryGetValue(ncf, out levelRaw);
+                double levelIn;
+                // (read below the −60 floor: a turned-down app can measure under −60 and still be playing; treating
+                // that as silence made size-proportional ducking let go and grab again)
+                if (!hasLevel || levelRaw <= KWeightedMeter.DeepFloorDb + 1.0) levelIn = AppInfo.MeterFloorDb;
+                else levelIn = Math.Max(AppInfo.MeterFloorDb, Math.Min(12.0, levelRaw - Dsp.WindowedGain(st.History, now, lag, MeterWindowS)));
+                if (hasLevel) levelRaw = Math.Max(AppInfo.MeterFloorDb, levelRaw);   // the latency tracker works on the meter scale
+                st.Input = hasLevel ? levelIn : AppInfo.MeterFloorDb;
+                // While our own gain moved fast (the start of a duck), the corrected level is unreliable: the meter and
+                // our record of the gain are a few ms apart, so a quick 18 dB step reads as an 18 dB louder app.
+                // Those readings made the level measuring take apps for far too loud, and made size-proportional
+                // ducking grab harder than it should. Such readings are skipped.
+                bool steady = Dsp.GainSpread(st.History, now, lag, MeterWindowS, SpreadMarginS) <= SpreadMaxDb;
+                if (steady || levelIn <= AppInfo.MeterFloorDb) st.SteadyLevel = levelIn;
+
+                // Normalize never learns from ducked sound: while the app is ducked, and until the meter can no longer
+                // be showing ducked sound (delay + averaging + margin), its loudness estimate is left alone. Correcting
+                // the reading for the duck works on paper, but any timing or level error would be taken for the
+                // game's own loudness and raise it as soon as the duck ends.
+                if (st.Gr > 0.05) st.DuckedAt = now;                // last tick's reduction is still being heard
+                bool clean = now - st.DuckedAt > lag + MeterWindowS + SpreadMarginS;
+
+                // normalize comes first; size-proportional ducking sees the level after it
+                st.AgcGain = AgcGain(st, cfg, agcAllowed && agcOn, levelIn, steady && clean, dt);
+                double judged = st.SteadyLevel;
+                double levelAfter = judged <= AppInfo.MeterFloorDb ? judged : Math.Min(12.0, judged + st.AgcGain);
+
+                if (activeAllowed && activeOn)
+                {
+                    st.ActiveGr = style == "duck" ? ActiveDuck(st, cfg, latched, now)
+                                                  : ActiveComp(st, cfg, latched, holding, levelAfter, now, dt, aAttack, aRelease);
+                }
+                else
+                {
+                    ReleaseActive(st);
+                    st.ActiveGr = Dsp.Smooth(st.ActiveGr, 0.0, dt, aAttack, aRelease);
+                }
+                st.Gr = Math.Min(AppInfo.MaxGrDb, st.ActiveGr);
+                // the gain really applied to this app's sessions (a raised master is taken back off them)
+                st.History.Push(now, st.AgcGain - st.Gr - (st.OnMaster ? MasterBoost : 0.0));
+                if (hasLevel) TrackLatency(st, levelRaw, now);
+            }
+
+            UpdateMaster(masterRoom);
+            string masterId = Master != null ? Master.DeviceId : null;
+            double masterCut = (!string.IsNullOrEmpty(masterId) && MasterBoost > 0) ? -MasterBoost : 0.0;
+
+            var protectedIds = new HashSet<string>(S.ProtectedAudioSessionIds);
+            bool dirty = false;
+            var headroom = new Dictionary<string, double>();
+            var onMaster = new HashSet<string>();
+            foreach (var sess in SessionCache)
+            {
+                string ncf = sess.Ncf;
+                bool onDevice = masterId != null && sess.Device == masterId;
+                double extra = onDevice ? masterCut : 0.0;
+                if (onDevice) onMaster.Add(ncf);
+                if (AppInfo.SystemProcesses.Contains(ncf))
+                {
+                    if (ncf == AppInfo.SystemSounds && (extra != 0 || OriginalVolumes.ContainsKey(sess.Sid)))
+                        dirty |= SetSessionFactor(sess, Math.Pow(10, extra / 20.0), now);   // only kept level
+                    continue;
+                }
+                AppState st;
+                State.TryGetValue(ncf, out st);
+                bool triggerFamily = ProtectedPids.Contains(sess.Pid);
+                double gr, boost, activePart;
+                if (st == null || (protectedIds.Contains(ncf + "|" + sess.Persistent) && !listed.ContainsKey(ncf)))
+                {
+                    gr = activePart = 0.0;
+                    boost = triggerFamily ? TriggerBoost : 0.0;
+                }
+                else if (triggerFamily)
+                {
+                    gr = 0.0;   // trigger app family: never ducked
+                    boost = st.AgcGain + TriggerBoost;
+                    activePart = 0.0;
+                }
+                else
+                {
+                    gr = st.Gr;
+                    boost = st.AgcGain;
+                    activePart = st.ActiveGr;
+                }
+                double factor = gr >= AppInfo.MaxGrDb - 0.01 ? 0.0 : Math.Pow(10, (boost - gr + extra) / 20.0);
+                if (activePart > 0.05) activeTouched.Add(sess.Sid);
+                dirty |= SetSessionFactor(sess, factor, now);
+                if (st != null && agcOn)
+                {
+                    double b = SessionBaseVolume(sess, now);
+                    double room = b <= 0.001 ? AppInfo.MaxGrDb : -20.0 * Math.Log10(Math.Min(1.0, b));
+                    double prev;
+                    headroom[ncf] = headroom.TryGetValue(ncf, out prev) ? Math.Min(prev, room) : room;
+                }
+            }
+            double minVolume = S.AgcMinVolume / 100.0;
+            double floorDb = minVolume > 0.001 ? 20.0 * Math.Log10(minVolume) : -AppInfo.MaxGrDb;
+            foreach (var kv in State)
+            {
+                var st = kv.Value;
+                double h;
+                st.HeadroomKnown = headroom.TryGetValue(kv.Key, out h);
+                st.Headroom = st.HeadroomKnown ? h : 0.0;          // room up to 100 %
+                st.AgcCeiling = st.Headroom + masterRoom;          // plus what a raised master could add
+                st.AgcFloor = Math.Min(st.Headroom, floorDb + st.Headroom);
+                st.OnMaster = onMaster.Contains(kv.Key);
+            }
+            if (dirty) SaveRecoveryJournal();
+
+            foreach (var kv in State)
+                if (nameSet.Contains(kv.Key)) kv.Value.LastSeen = now;
+            foreach (string ncf in State.Where(p => !nameSet.Contains(p.Key) &&
+                                                    ((p.Value.Gr == 0.0 && p.Value.AgcGain == 0.0) || now - p.Value.LastSeen > ForgetAppS))
+                                        .Select(p => p.Key).ToList())
+                State.Remove(ncf);
+            GateOn = activeOn && latched;
+            UpdateStatus(activeOn, triggerLevel, latched, holding);
+        }
+
+        static string Signed(double v) { return (v >= 0 ? "+" : "") + v.ToString("F1", CultureInfo.InvariantCulture); }
+
+        void UpdateStatus(bool activeOn, double triggerLevel, bool latched, bool holding)
+        {
+            var working = State.Values.Where(st => st.Gr >= 0.3).OrderByDescending(st => st.Gr).ToList();
+            var boosted = State.Values.Where(st => Math.Abs(st.AgcGain) >= 0.3).ToList();
+            var parts = new List<string>();
+            if (activeOn)
+            {
+                if (TriggerTargets.Count == 0) parts.Add("감지 대상 앱 실행 대기 중");
+                else
+                {
+                    string state = holding ? "복귀 대기 중" : (latched ? "더킹 중" : "대기");
+                    parts.Add(string.Format("감지 대상 {0} {1} · {2}", triggerLevel.ToString("F0", CultureInfo.InvariantCulture), LevelUnit(), state));
+                }
+            }
+            if (working.Count > 0)
+                parts.Add("줄이는 중: " + string.Join(", ", working.Take(4).Select(st => st.Name + " −" + st.Gr.ToString("F1", CultureInfo.InvariantCulture) + " dB")));
+            if (boosted.Count > 0)
+                parts.Add("노멀라이즈: " + string.Join(", ", boosted.Take(4).Select(st => st.Name + " " + Signed(st.AgcGain) + " dB")));
+            if (working.Count == 0 && boosted.Count == 0) parts.Add("조절 없음");
+            if (MasterBoost > 0.05) parts.Add("전체 볼륨 +" + MasterBoost.ToString("F1", CultureInfo.InvariantCulture) + " dB");
+            SetStatus(string.Join(" · ", parts));
+        }
+
+        // ── volume control ──
+        /// <summary>Apply factor relative to the session's original volume. Returns true if the journal changed.</summary>
+        public bool SetSessionFactor(SessionEntry sess, double factor, double now)
+        {
+            string sid = sess.Sid;
+            var vol = sess.Vol;
+            OriginalVolume entry;
+            OriginalVolumes.TryGetValue(sid, out entry);
+            if (Math.Abs(factor - 1.0) < 0.0005)
+            {
+                if (entry == null) return false;     // nothing to undo (a restore glide may still be finishing)
+                double target = RestoreTarget(sid, entry.Base);
+                double cur;
+                try { cur = vol.Get(); } catch { cur = target; }
+                if (S.SmoothVolume && Math.Abs(cur - target) > 0.002)
+                {
+                    MoveVolume(sid, vol, cur, target);
+                    Ramp r;
+                    if (Ramps.TryGetValue(sid, out r)) r.Restore = true;
+                }
+                else
+                {
+                    Ramps.Remove(sid);
+                    try { vol.Set((float)target); } catch { }
+                }
+                OriginalVolumes.Remove(sid);
+                lastSet.Remove(sid);
+                lastFactor.Remove(sid);
+                lastCheck.Remove(sid);
+                activeTouched.Remove(sid);
+                return true;
+            }
+            double previousFactor, checkedAt;
+            if (entry != null && lastFactor.TryGetValue(sid, out previousFactor) && Math.Abs(previousFactor - factor) < 1e-4
+                && !Ramps.ContainsKey(sid) && now - (lastCheck.TryGetValue(sid, out checkedAt) ? checkedAt : -1e9) < RecheckS)
+                return false;    // nothing changed since the last look; check the slider again shortly
+            double current;
+            try { current = vol.Get(); } catch { return false; }
+            lastCheck[sid] = now;
+            bool dirty = false;
+            if (entry == null)
+            {
+                // if we are still gliding back to the original volume, that original is the base
+                Ramp ramp;
+                double b = Ramps.TryGetValue(sid, out ramp) && ramp.Restore ? ramp.Target : current;
+                entry = new OriginalVolume { Vol = vol, Base = b, Name = sess.Name, Pid = sess.Pid, Persistent = sess.Persistent };
+                OriginalVolumes[sid] = entry;
+                WriteSessionDiagnostic("ADJUST", sess.Pid, sess.Name, sid, current, "");
+                dirty = true;
+            }
+            else
+            {
+                double last;
+                bool hasLast = lastSet.TryGetValue(sid, out last);
+                double prevFactor = lastFactor.TryGetValue(sid, out previousFactor) ? previousFactor : factor;
+                if (hasLast && Math.Abs(current - last) > 0.015 && prevFactor > 0.01)
+                {
+                    // The user moved the mixer slider while we were adjusting: adopt it as the new base.
+                    entry.Base = Math.Min(1.0, current / prevFactor);
+                    dirty = true;
+                }
+            }
+            double targetVolume = Math.Max(0.0, Math.Min(1.0, entry.Base * factor));
+            // dead band of about 0.1 dB (an absolute step was several dB at low volumes and could leave a fade short)
+            if (Math.Abs(current - targetVolume) > Math.Max(0.0003, targetVolume * 0.01)) current = MoveVolume(sid, vol, current, targetVolume);
+            else Ramps.Remove(sid);
+            lastSet[sid] = current;
+            lastFactor[sid] = factor;
+            return dirty;
+        }
+
+        /// <summary>Set a session volume. With smooth mode on, glide there in small steps until the next tick instead of
+        /// jumping once per tick (the jumps can be heard as clicks). Returns the value set now.</summary>
+        double MoveVolume(string sid, IVolume vol, double current, double target)
+        {
+            if (!S.SmoothVolume)
+            {
+                Ramps.Remove(sid);
+                try { vol.Set((float)target); return target; }
+                catch { return current; }
+            }
+            Ramp ramp;
+            if (Ramps.TryGetValue(sid, out ramp) && Math.Abs(ramp.Target - target) < 0.0005) return current;   // already gliding
+            Ramps[sid] = new Ramp { Vol = vol, Start = current, Target = target, T0 = Now(), Dur = RampS, Written = current };
+            if (rampJob == null) rampJob = Schedule(RampStepMs, RampStep);
+            return current;
+        }
+
+        public void RampStep()
+        {
+            rampJob = null;
+            if (!Running) { Ramps.Clear(); return; }
+            double now = Now();
+            foreach (var kv in Ramps.ToList())
+            {
+                var ramp = kv.Value;
+                double progress = Math.Min(1.0, (now - ramp.T0) / ramp.Dur);
+                double value = ramp.Start + (ramp.Target - ramp.Start) * progress;
+                if (Math.Abs(value - ramp.Written) >= 0.0005 || progress >= 1.0)
+                {
+                    try { ramp.Vol.Set((float)value); ramp.Written = value; }
+                    catch { Ramps.Remove(kv.Key); continue; }
+                }
+                if (lastSet.ContainsKey(kv.Key)) lastSet[kv.Key] = value;
+                if (progress >= 1.0) Ramps.Remove(kv.Key);
+            }
+            if (Ramps.Count > 0) rampJob = Schedule(RampStepMs, RampStep);
+        }
+
+        /// <summary>The volume the user set for this session (before our adjustment).</summary>
+        double SessionBaseVolume(SessionEntry sess, double now)
+        {
+            OriginalVolume entry;
+            if (OriginalVolumes.TryGetValue(sess.Sid, out entry)) return entry.Base;
+            KeyValuePair<double, double> cached;
+            if (baseCache.TryGetValue(sess.Sid, out cached) && now - cached.Value < 1.0) return cached.Key;
+            double value;
+            try { value = sess.Vol.Get(); } catch { value = 1.0; }
+            baseCache[sess.Sid] = new KeyValuePair<double, double>(value, now);
+            return value;
+        }
+
+        double RestoreTarget(string sid, double original)
+        {
+            if (S.RestoreMode == "fixed" && activeTouched.Contains(sid)) return S.RestoreVolume / 100.0;
+            return original;
+        }
+
+        /// <summary>Remember to put an app's volume back when it (or its device) appears again. One per app session
+        /// identity, so a journal never grows with every close.</summary>
+        void AddPending(string sid, string name, string persistent, double volume)
+        {
+            string ncf = AppInfo.Fold(name);
+            PendingRestore.RemoveAll(i => AppInfo.Fold(JStr(i, "process_name")) == ncf &&
+                                          (JStr(i, "instance_id") == sid || (persistent != "" && JStr(i, "persistent_id") == persistent)));
+            PendingRestore.Add(new Dictionary<string, object> {
+                { "instance_id", sid }, { "process_name", name }, { "persistent_id", persistent },
+                { "volume", volume }, { "saved_at", Clock.UnixNow } });
+        }
+
+        /// <summary>Put every lowered session back. One whose app already quit (e.g. Windows closed the game a moment
+        /// before this program while shutting down) does not keep the volume, so it is put back at its next start.</summary>
+        void PutBackAll(bool toRestoreTarget)
+        {
+            HashSet<string> live = null;
+            if (OriginalVolumes.Count > 0)
+            {
+                try { live = new HashSet<string>(GetScanner().Scan().Select(x => x.Sid)); } catch { }
+            }
+            foreach (var kv in OriginalVolumes.ToList())
+            {
+                var e = kv.Value;
+                double target = toRestoreTarget ? RestoreTarget(kv.Key, e.Base) : e.Base;
+                bool ok;
+                try { e.Vol.Set((float)target); ok = true; } catch { ok = false; }
+                if (!ok || live == null || !live.Contains(kv.Key))
+                {
+                    AddPending(kv.Key, e.Name, e.Persistent, target);
+                    WriteSessionDiagnostic("VANISHED", e.Pid, e.Name, kv.Key, target, "closed before this program: put back at its next start");
+                }
+            }
+        }
+
+        public void Restore()
+        {
+            Ramps.Clear();
+            ReleaseMaster();
+            PutBackAll(false);
+            OriginalVolumes.Clear();
+            lastSet.Clear();
+            lastFactor.Clear();
+            lastCheck.Clear();
+            activeTouched.Clear();
+            SaveRecoveryJournal();
+        }
+
+        public void FinishRestore()
+        {
+            Ramps.Clear();
+            ReleaseMaster();
+            TriggerBoost = 0.0;
+            PutBackAll(true);
+            OriginalVolumes.Clear();
+            lastSet.Clear();
+            lastFactor.Clear();
+            lastCheck.Clear();
+            activeTouched.Clear();
+            SaveRecoveryJournal();
+        }
+
+        // ── diagnostics ──
+        void WriteSessionDiagnostic(string action, int pid, string name, string sid, double? volume, string detail)
+        {
+            string key = action + "|" + pid + "|" + sid;
+            if (!loggedSessions.Add(key)) return;
+            loggedOrder.Enqueue(key);
+            if (loggedOrder.Count > 500) loggedSessions.Remove(loggedOrder.Dequeue());
+            string vt = volume.HasValue ? volume.Value.ToString("F4", CultureInfo.InvariantCulture) : "unknown";
+            WriteDiagnostic(action, string.Format("pid={0} app='{1}' volume={2} session='{3}' {4}", pid, name, vt, sid, detail));
+        }
+
+        public void WriteDiagnostic(string action, string details)
+        {
+            DiagnosticLines.Add(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " [" + action + "] " + details);
+            if (DiagnosticLines.Count > 500) DiagnosticLines.RemoveAt(0);
+        }
+    }
+}

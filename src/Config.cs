@@ -1,0 +1,528 @@
+﻿// Settings model: constants, defaults, validation, migration from older versions, registry storage.
+// The registry layout is exactly the one the Python build (1.x - 4.0) writes, so settings carry over both ways.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Web.Script.Serialization;
+using Microsoft.Win32;
+
+namespace SoundBalancer
+{
+    static class AppInfo
+    {
+        public const string Name = "사운드 밸런서";
+        // Semantic Versioning (MAJOR.MINOR.PATCH), shown as "v1.0.0". For this app the "public API" is what a
+        // user already has: saved settings and measurements, the features and options on screen, and what each
+        // setting does. Versions only ever go up.
+        //   MAJOR — breaks that: saved settings or measurements are lost or must be redone, a feature or option is
+        //           removed, or a setting now means something different (same settings, different result).
+        //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
+        //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
+        // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
+        public const string Version = "1.0.0";
+        public static readonly string Title = Name + " v" + Version;
+        public const string RunValueName = "SoundBalancer";
+        public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
+        public const string MicName = "__mic__";          // trigger entry that means "my microphone"
+        public const string SystemSounds = "#system";     // the Windows system-sounds session
+        public static readonly HashSet<string> SystemProcesses = new HashSet<string> { "audiodg.exe", "system", SystemSounds };
+        public const double MaxGrDb = 60.0;
+        public const double DefaultTriggerThreshold = -40.0;
+        public const double DefaultMicThreshold = -45.0;
+        public const double MeterFloorDb = -60.0;
+        public const int MinRelease = 2, MaxRelease = 7, DefaultRelease = 4;   // normalize release time (Windows' 2…7 scale)
+        public static readonly int OwnPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+        // Any copy of this program (old or new build, Python or C#) counts as "this program".
+        public static readonly string[] SelfNamePrefixes = { "오디오 더킹", "사운드 밸런서", "audio_ducker", "soundbalancer", "sound_balancer" };
+        public static readonly string[] Curves = { "linear", "fast", "slow", "smooth" };
+
+        // Settings stay under the old key so existing configurations carry over.
+        public static string RegPath
+        {
+            get
+            {
+                string env = Environment.GetEnvironmentVariable("SOUNDDUCKER_REG_PATH");
+                return string.IsNullOrEmpty(env) ? @"Software\SoundDucker" : env;
+            }
+        }
+
+        public static bool IsSelfApp(string ncf)
+        {
+            foreach (string p in SelfNamePrefixes)
+                if (ncf.StartsWith(p.ToLowerInvariant(), StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        public static string Fold(string s) { return (s ?? "").ToLowerInvariant(); }
+    }
+
+    class TargetCfg
+    {
+        public string Name;               // null for the default row
+        public bool ActiveOn = true;
+        public double ActiveThreshold = -30.0;
+        public double ActiveRatio = 4.0;
+        public int ActivePercent = 30;
+        public int ActiveMinPercent = 0;  // size-proportional: never duck below this % (0 = no floor)
+        public bool AgcOn = true;
+        public double AgcTarget = -20.0;
+
+        public TargetCfg Clone() { return (TargetCfg)MemberwiseClone(); }
+
+        public Dictionary<string, object> ToJson()
+        {
+            var d = new Dictionary<string, object>();
+            if (Name != null) d["name"] = Name;
+            d["active_on"] = ActiveOn;
+            d["active_threshold"] = ActiveThreshold;
+            d["active_ratio"] = ActiveRatio;
+            d["active_percent"] = ActivePercent;
+            d["active_min_percent"] = ActiveMinPercent;
+            d["agc_on"] = AgcOn;
+            d["agc_target"] = AgcTarget;
+            return d;
+        }
+    }
+
+    class TriggerCfg
+    {
+        public string Name = "";
+        public string Title = "";
+        public double Threshold = AppInfo.DefaultTriggerThreshold;
+
+        public Dictionary<string, object> ToJson()
+        {
+            var d = new Dictionary<string, object>();
+            d["name"] = Name;
+            d["title"] = Title;
+            d["threshold"] = Threshold;
+            return d;
+        }
+    }
+
+    class Settings
+    {
+        public string TriggerName = "", TriggerTitle = "";
+        public bool StartupEnabled, BackgroundEnabled;
+        public List<string> ExcludedProcessNames = new List<string>();
+        public List<string> ProtectedAudioSessionIds = new List<string>();
+        public List<TriggerCfg> TriggerApps = new List<TriggerCfg>();
+        public int DuckFadeMs = 0, RestoreFadeMs = 500, ShortSoundIgnoreMs = 0, RestoreHoldMs = 0;
+        public string RestoreMode = "original";
+        public int RestoreVolume = 50;
+        public string DuckAttackCurve = "fast", DuckReleaseCurve = "smooth";
+        public int DuckTriggerBoostDb = 0;
+        public bool AgcMasterBoost = false;
+        public int AgcMasterBoostMaxDb = 20;
+        public int DuckKneeDb = 6;
+        public string MeasureMode = "lufs";
+        public bool SmoothVolume = true;
+        public int LatencyMs = 0, LatencySamples = 0;
+        public bool AgcEnabled = false;
+        public int AgcRelease = AppInfo.DefaultRelease;   // normalize: Windows-style release time 2 (short) … 7 (long)
+        public int AgcMinVolume = 5;
+        public double AgcGateDb = -50.0;
+        public bool ActiveEnabled = true;
+        public string ActiveStyle = "duck";
+        public List<TargetCfg> TargetApps = new List<TargetCfg>();
+        public TargetCfg DefaultTarget = new TargetCfg();
+        public int ActiveAttackMs = 30, ActiveReleaseMs = 500;
+    }
+
+    static class Json
+    {
+        static JavaScriptSerializer Serializer()
+        {
+            return new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 64 };
+        }
+
+        public static object Parse(string text)
+        {
+            try { return Serializer().DeserializeObject(text); }
+            catch { return null; }
+        }
+
+        public static string Write(object value) { return Serializer().Serialize(value); }
+    }
+
+    static class Config
+    {
+        // keys the registry holds (same names as the Python build)
+        public static readonly string[] Keys = {
+            "trigger_name", "trigger_title", "startup_enabled", "background_enabled", "excluded_process_names",
+            "protected_audio_session_ids", "trigger_apps", "duck_fade_ms", "restore_fade_ms", "short_sound_ignore_ms",
+            "restore_hold_ms", "restore_mode", "restore_volume", "duck_attack_curve", "duck_release_curve",
+            "duck_trigger_boost_db", "agc_master_boost", "agc_master_boost_max_db", "duck_knee_db", "measure_mode",
+            "smooth_volume", "latency_ms", "latency_samples", "agc_enabled", "agc_release", "agc_min_volume",
+            "agc_gate_db", "active_enabled", "active_style", "target_apps", "default_target",
+            "active_attack_ms", "active_release_ms" };
+        static readonly string[] LegacyKeys = { "duck_percent", "threshold_dbfs", "control_mode", "comp_source", "comp_apps",
+            "comp_default_enabled", "comp_default_threshold", "comp_default_ratio", "comp_attack_ms", "comp_release_ms", "knee_db" };
+
+        // ── loose value conversion (registry DWORD/SZ, JSON numbers) ──
+        public static bool TryDouble(object v, out double d)
+        {
+            d = 0;
+            if (v == null) return false;
+            if (v is bool) { d = (bool)v ? 1 : 0; return true; }
+            if (v is string) return double.TryParse(((string)v).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d);
+            if (v is IConvertible)
+            {
+                try { d = Convert.ToDouble(v, CultureInfo.InvariantCulture); return !double.IsNaN(d); }
+                catch { return false; }
+            }
+            return false;
+        }
+
+        /// <summary>A number typed into a box. Where only negative values make sense (dB / LUFS levels, which are
+        /// below 0 dBFS) a positive number means the negative one: "20" is −20.</summary>
+        public static bool ParseTyped(string text, bool negativeOnly, CultureInfo culture, out double value)
+        {
+            if (!double.TryParse((text ?? "").Trim(), NumberStyles.Float, culture, out value) || double.IsNaN(value) || double.IsInfinity(value))
+                return false;
+            if (negativeOnly && value > 0) value = -value;
+            return true;
+        }
+
+        public static double ClampD(object v, double lo, double hi, double? fallback = null)
+        {
+            double d;
+            if (!TryDouble(v, out d)) return fallback ?? lo;
+            return Math.Max(lo, Math.Min(hi, d));
+        }
+
+        public static int ClampI(object v, double lo, double hi, int? fallback = null)
+        {
+            double d;
+            if (!TryDouble(v, out d)) return fallback ?? (int)lo;
+            return (int)Math.Truncate(Math.Max(lo, Math.Min(hi, d)));
+        }
+
+        /// <summary>Python's bool(int(x)) for stored switches.</summary>
+        static bool IntBool(object v, bool fallback)
+        {
+            if (v is bool) return (bool)v;
+            double d;
+            return TryDouble(v, out d) ? (int)d != 0 : fallback;
+        }
+
+        /// <summary>Python truthiness, for JSON fields.</summary>
+        public static bool Truthy(object v)
+        {
+            if (v == null) return false;
+            if (v is bool) return (bool)v;
+            if (v is string) return ((string)v).Length > 0;
+            double d;
+            return TryDouble(v, out d) ? d != 0 : true;
+        }
+
+        static object Get(IDictionary<string, object> d, string key)
+        {
+            object v;
+            return d != null && d.TryGetValue(key, out v) ? v : null;
+        }
+
+        static List<object> AsList(object v)
+        {
+            var list = new List<object>();
+            if (v == null) return list;
+            if (v is string) { if (((string)v).Length > 0) list.Add(v); return list; }
+            if (v is IEnumerable) foreach (object o in (IEnumerable)v) list.Add(o);
+            return list;
+        }
+
+        static List<Dictionary<string, object>> DictList(object v)
+        {
+            var output = new List<Dictionary<string, object>>();
+            foreach (object raw in AsList(v))
+            {
+                object item = raw is string ? Json.Parse((string)raw) : raw;
+                var d = item as Dictionary<string, object>;
+                if (d != null && Truthy(Get(d, "name"))) output.Add(d);
+            }
+            return output;
+        }
+
+        static string Str(object v) { return v == null ? "" : Convert.ToString(v, CultureInfo.InvariantCulture); }
+
+        public static TargetCfg SanitizeTarget(IDictionary<string, object> item, TargetCfg b = null)
+        {
+            b = b ?? new TargetCfg();
+            var t = new TargetCfg();
+            t.ActiveOn = item.ContainsKey("active_on") ? Truthy(item["active_on"]) : b.ActiveOn;
+            t.ActiveThreshold = ClampD(item.ContainsKey("active_threshold") ? item["active_threshold"] : b.ActiveThreshold, -60, 0);
+            t.ActiveRatio = ClampD(item.ContainsKey("active_ratio") ? item["active_ratio"] : b.ActiveRatio, 1, 20);
+            t.ActivePercent = ClampI(item.ContainsKey("active_percent") ? item["active_percent"] : b.ActivePercent, 0, 100);
+            t.ActiveMinPercent = ClampI(item.ContainsKey("active_min_percent") ? item["active_min_percent"] : b.ActiveMinPercent, 0, 100);
+            t.AgcOn = item.ContainsKey("agc_on") ? Truthy(item["agc_on"]) : b.AgcOn;
+            t.AgcTarget = ClampD(item.ContainsKey("agc_target") ? item["agc_target"] : b.AgcTarget, -60, 0);
+            t.Name = item.ContainsKey("name") ? Str(item["name"]) : null;
+            return t;
+        }
+
+        public static TargetCfg NewTarget(string name, TargetCfg from)
+        {
+            var t = from.Clone();
+            t.Name = name;
+            return t;
+        }
+
+        /// <summary>Turn raw stored values (any version) into complete, valid settings.</summary>
+        public static Settings Sanitize(Dictionary<string, object> values)
+        {
+            values = values ?? new Dictionary<string, object>();
+            var s = new Settings();
+            Func<string, object> V = k => Get(values, k);
+            Func<string, bool> Has = k => values.ContainsKey(k);
+
+            if (Has("restore_volume")) s.RestoreVolume = ClampI(V("restore_volume"), 0, 100, 50);
+            if (Has("duck_fade_ms")) s.DuckFadeMs = ClampI(V("duck_fade_ms"), 0, 5000, 0);
+            if (Has("restore_fade_ms")) s.RestoreFadeMs = ClampI(V("restore_fade_ms"), 0, 5000, 500);
+            if (Has("short_sound_ignore_ms")) s.ShortSoundIgnoreMs = ClampI(V("short_sound_ignore_ms"), 0, 5000, 0);
+            if (Has("restore_hold_ms")) s.RestoreHoldMs = ClampI(V("restore_hold_ms"), 0, 5000, 0);
+            object knee = Has("duck_knee_db") ? V("duck_knee_db") : (Has("knee_db") ? V("knee_db") : null);  // 2.4 had one shared knee
+            if (knee != null) s.DuckKneeDb = ClampI(knee, 0, 24, 6);
+            s.MeasureMode = Str(V("measure_mode")) == "rms" ? "rms" : "lufs";
+            if (Has("latency_ms")) s.LatencyMs = ClampI(V("latency_ms"), 0, 300, 0);
+            if (Has("latency_samples")) s.LatencySamples = ClampI(V("latency_samples"), 0, 1000, 0);
+            string ac = Str(V("duck_attack_curve")), rc = Str(V("duck_release_curve"));
+            if (AppInfo.Curves.Contains(ac)) s.DuckAttackCurve = ac;
+            if (AppInfo.Curves.Contains(rc)) s.DuckReleaseCurve = rc;
+            if (Has("duck_trigger_boost_db")) s.DuckTriggerBoostDb = ClampI(V("duck_trigger_boost_db"), 0, 12, 0);
+            if (Has("agc_master_boost_max_db")) s.AgcMasterBoostMaxDb = ClampI(V("agc_master_boost_max_db"), 0, 40, 20);
+            if (Has("agc_release")) s.AgcRelease = ClampI(V("agc_release"), AppInfo.MinRelease, AppInfo.MaxRelease, AppInfo.DefaultRelease);
+            if (Has("agc_min_volume")) s.AgcMinVolume = ClampI(V("agc_min_volume"), 0, 100, 5);
+            if (Has("agc_gate_db")) s.AgcGateDb = ClampD(V("agc_gate_db"), -60, -20, -50.0);
+            if (Has("active_attack_ms")) s.ActiveAttackMs = ClampI(V("active_attack_ms"), 1, 2000, 30);
+            if (Has("active_release_ms")) s.ActiveReleaseMs = ClampI(V("active_release_ms"), 10, 5000, 500);
+            s.StartupEnabled = IntBool(V("startup_enabled"), false);
+            s.BackgroundEnabled = IntBool(V("background_enabled"), false);
+            s.ActiveEnabled = IntBool(V("active_enabled"), true);
+            s.AgcEnabled = IntBool(V("agc_enabled"), false);
+            s.SmoothVolume = IntBool(V("smooth_volume"), true);
+            s.AgcMasterBoost = IntBool(V("agc_master_boost"), false);
+            s.RestoreMode = Str(V("restore_mode")) == "fixed" ? "fixed" : "original";
+            s.ActiveStyle = Str(V("active_style")) == "comp" ? "comp" : "duck";
+            s.TriggerName = Str(V("trigger_name"));
+            s.TriggerTitle = Str(V("trigger_title"));
+            s.ExcludedProcessNames = AsList(V("excluded_process_names")).Select(Str).Where(n => n.Length > 0)
+                .Distinct().OrderBy(n => n.ToLowerInvariant(), StringComparer.Ordinal).ToList();
+            s.ProtectedAudioSessionIds = AsList(V("protected_audio_session_ids")).Select(Str).Where(n => n.Length > 0)
+                .Distinct().OrderBy(n => n, StringComparer.Ordinal).ToList();
+
+            var triggers = new List<TriggerCfg>();
+            var rawThresholds = new List<object>();
+            foreach (var d in DictList(V("trigger_apps")))
+            {
+                triggers.Add(new TriggerCfg { Name = Str(d["name"]), Title = Str(Get(d, "title")) });
+                rawThresholds.Add(Get(d, "threshold"));
+            }
+            if (triggers.Count == 0 && s.TriggerName.Length > 0)
+            {
+                triggers.Add(new TriggerCfg { Name = s.TriggerName, Title = s.TriggerTitle });
+                rawThresholds.Add(null);
+            }
+
+            object dt = V("default_target");
+            if (dt is string) dt = Json.Parse((string)dt);
+            var defaultTarget = dt as Dictionary<string, object> ?? new Dictionary<string, object>();
+
+            List<Dictionary<string, object>> targets;
+            TargetCfg defaultBase;
+            if (Has("target_apps"))
+            {
+                targets = DictList(V("target_apps"));
+                defaultBase = new TargetCfg();
+            }
+            else
+            {
+                MigrateLegacy(values, s, out targets, out defaultTarget, out defaultBase);
+            }
+            s.DefaultTarget = SanitizeTarget(defaultTarget, defaultBase);
+            s.DefaultTarget.Name = null;
+            // 5.0 replaced auto level (off for unlisted apps by default) with one-switch normalize, which covers every
+            // app: settings from before (no release time saved yet) start with it on for the default row
+            if (!Has("agc_release")) s.DefaultTarget.AgcOn = true;
+            var seen = new HashSet<string>();
+            foreach (var item in targets)
+            {
+                string key = AppInfo.Fold(Str(item["name"]));
+                if (!seen.Add(key)) continue;
+                s.TargetApps.Add(SanitizeTarget(item));
+            }
+            // Before 2.4 the ducking threshold lived on the target rows and measured the trigger app.
+            double fallback = s.DefaultTarget.ActiveThreshold;
+            for (int i = 0; i < triggers.Count; i++)
+                triggers[i].Threshold = ClampD(rawThresholds[i] ?? fallback, -60, 0, AppInfo.DefaultTriggerThreshold);
+            s.TriggerApps = triggers;
+            return s;
+        }
+
+        /// <summary>Convert 1.15 (duck) and 2.0 (compressor mode) settings into the layered model.</summary>
+        static void MigrateLegacy(Dictionary<string, object> values, Settings s, out List<Dictionary<string, object>> targets,
+                                  out Dictionary<string, object> defaultTarget, out TargetCfg defaultBase)
+        {
+            int duckPercent = ClampI(Get(values, "duck_percent") ?? 30, 0, 100, 30);
+            double threshold = ClampD(Get(values, "threshold_dbfs") ?? -30.0, -60, 0, -30.0);
+            var def = new TargetCfg { ActivePercent = duckPercent, ActiveThreshold = threshold };
+            defaultTarget = def.ToJson();
+            targets = new List<Dictionary<string, object>>();
+            if (Str(Get(values, "control_mode")) == "compressor")
+            {
+                bool byTrigger = Str(Get(values, "comp_source") ?? "self") == "trigger";
+                double dThr = ClampD(Get(values, "comp_default_threshold") ?? -20.0, -60, 0, -20.0);
+                double dRatio = ClampD(Get(values, "comp_default_ratio") ?? 4.0, 1, 20, 4.0);
+                bool dOn = IntBool(Get(values, "comp_default_enabled") ?? 0, false);
+                foreach (var item in DictList(Get(values, "comp_apps")))
+                {
+                    var t = new TargetCfg { Name = Str(item["name"]) };
+                    if (byTrigger)
+                    {
+                        t.ActiveOn = item.ContainsKey("enabled") ? Truthy(item["enabled"]) : true;
+                        t.ActiveThreshold = ClampD(Get(item, "threshold") ?? -20, -60, 0, -20.0);
+                        t.ActiveRatio = ClampD(Get(item, "ratio") ?? 4, 1, 20, 4.0);
+                    }
+                    else
+                    {
+                        t.ActiveThreshold = threshold;
+                        t.ActivePercent = duckPercent;
+                    }
+                    targets.Add(t.ToJson());
+                }
+                if (byTrigger)
+                {
+                    s.ActiveStyle = "comp";
+                    s.ActiveEnabled = true;
+                    def.ActiveOn = dOn;
+                    def.ActiveThreshold = dThr;
+                    def.ActiveRatio = dRatio;
+                    defaultTarget = def.ToJson();
+                    if (Get(values, "comp_attack_ms") != null) s.ActiveAttackMs = ClampI(values["comp_attack_ms"], 1, 2000, 30);
+                    if (Get(values, "comp_release_ms") != null) s.ActiveReleaseMs = ClampI(values["comp_release_ms"], 10, 5000, 500);
+                }
+                else
+                {
+                    s.ActiveEnabled = Get(values, "trigger_apps") != null || Str(Get(values, "trigger_name")).Length > 0;
+                }
+            }
+            defaultBase = new TargetCfg();
+        }
+
+        // ── registry storage ──
+        public static Dictionary<string, object> ReadRaw(string regPath = null)
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(regPath ?? AppInfo.RegPath))
+            {
+                if (key == null) return null;
+                var values = new Dictionary<string, object>();
+                foreach (string name in Keys.Concat(LegacyKeys))
+                {
+                    object v = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    if (v != null) values[name] = v;
+                }
+                return values;
+            }
+        }
+
+        public static Settings Load(string regPath = null)
+        {
+            Dictionary<string, object> values = null;
+            try { values = ReadRaw(regPath); } catch { }
+            bool hasKey = values != null;
+            values = values ?? new Dictionary<string, object>();
+            Settings s = Sanitize(values);
+            if (values.Count > 0 && (!values.ContainsKey("target_apps") || !hasKey))
+            {
+                try { Write(s, regPath); } catch { }
+            }
+            return s;
+        }
+
+        static string Py(double v)
+        {
+            // like Python's str(float): always a decimal point
+            string t = v.ToString("R", CultureInfo.InvariantCulture);
+            return t.Contains(".") || t.Contains("E") ? t : t + ".0";
+        }
+
+        public static void Write(Settings s, string regPath = null)
+        {
+            using (var key = Registry.CurrentUser.CreateSubKey(regPath ?? AppInfo.RegPath))
+            {
+                Action<string, bool> B = (n, v) => key.SetValue(n, v ? 1 : 0, RegistryValueKind.DWord);
+                Action<string, int> I = (n, v) => key.SetValue(n, Math.Max(0, v), RegistryValueKind.DWord);
+                Action<string, string> S = (n, v) => key.SetValue(n, v ?? "", RegistryValueKind.String);
+                S("trigger_name", s.TriggerName);
+                S("trigger_title", s.TriggerTitle);
+                B("startup_enabled", s.StartupEnabled);
+                B("background_enabled", s.BackgroundEnabled);
+                key.SetValue("excluded_process_names", s.ExcludedProcessNames.ToArray(), RegistryValueKind.MultiString);
+                key.SetValue("protected_audio_session_ids", s.ProtectedAudioSessionIds.ToArray(), RegistryValueKind.MultiString);
+                key.SetValue("trigger_apps", s.TriggerApps.Select(t => Json.Write(t.ToJson())).ToArray(), RegistryValueKind.MultiString);
+                I("duck_fade_ms", s.DuckFadeMs);
+                I("restore_fade_ms", s.RestoreFadeMs);
+                I("short_sound_ignore_ms", s.ShortSoundIgnoreMs);
+                I("restore_hold_ms", s.RestoreHoldMs);
+                S("restore_mode", s.RestoreMode);
+                I("restore_volume", s.RestoreVolume);
+                S("duck_attack_curve", s.DuckAttackCurve);
+                S("duck_release_curve", s.DuckReleaseCurve);
+                I("duck_trigger_boost_db", s.DuckTriggerBoostDb);
+                B("agc_master_boost", s.AgcMasterBoost);
+                I("agc_master_boost_max_db", s.AgcMasterBoostMaxDb);
+                I("duck_knee_db", s.DuckKneeDb);
+                S("measure_mode", s.MeasureMode);
+                B("smooth_volume", s.SmoothVolume);
+                I("latency_ms", s.LatencyMs);
+                I("latency_samples", s.LatencySamples);
+                B("agc_enabled", s.AgcEnabled);
+                I("agc_release", s.AgcRelease);
+                I("agc_min_volume", s.AgcMinVolume);
+                S("agc_gate_db", Py(s.AgcGateDb));
+                B("active_enabled", s.ActiveEnabled);
+                S("active_style", s.ActiveStyle);
+                key.SetValue("target_apps", s.TargetApps.Select(t => Json.Write(t.ToJson())).ToArray(), RegistryValueKind.MultiString);
+                var def = s.DefaultTarget.Clone();
+                def.Name = null;
+                S("default_target", Json.Write(def.ToJson()));
+                I("active_attack_ms", s.ActiveAttackMs);
+                I("active_release_ms", s.ActiveReleaseMs);
+            }
+        }
+
+        public static List<Dictionary<string, object>> LoadJournal(string regPath = null)
+        {
+            var output = new List<Dictionary<string, object>>();
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(regPath ?? AppInfo.RegPath))
+                {
+                    if (key == null) return output;
+                    var raw = key.GetValue("recovery_journal") as string;
+                    if (raw == null) return output;
+                    var list = Json.Parse(raw) as object[];
+                    if (list == null) return output;
+                    foreach (object o in list)
+                    {
+                        var d = o as Dictionary<string, object>;
+                        if (d != null) output.Add(d);
+                    }
+                }
+            }
+            catch { }
+            return output;
+        }
+
+        public static void WriteJournal(List<Dictionary<string, object>> journal, string regPath = null)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(regPath ?? AppInfo.RegPath))
+                    key.SetValue("recovery_journal", Json.Write(journal), RegistryValueKind.String);
+            }
+            catch { }
+        }
+    }
+}
