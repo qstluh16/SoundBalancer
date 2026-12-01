@@ -13,7 +13,7 @@ namespace SoundBalancer
     static class AppInfo
     {
         public const string Name = "사운드 밸런서";
-        // Semantic Versioning (MAJOR.MINOR.PATCH), shown as "v1.0.3". For this app the "public API" is what a
+        // Semantic Versioning (MAJOR.MINOR.PATCH), shown as "v1.1.0". For this app the "public API" is what a
         // user already has: saved settings and measurements, the features and options on screen, and what each
         // setting does. Versions only ever go up.
         //   MAJOR — breaks that: saved settings or measurements are lost or must be redone, a feature or option is
@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.0.3";
+        public const string Version = "1.1.0";
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
@@ -121,6 +121,8 @@ namespace SoundBalancer
         public bool SmoothVolume = true;
         public int LatencyMs = 0, LatencySamples = 0;
         public List<string> PreFaderApps = new List<string>();   // apps whose sound is measured before their volume (learned)
+        public List<string> FaderCheckedApps = new List<string>(); // apps checked by the volume wiggle and found to follow their volume
+        public bool LoudnessCap = true;                           // ignore corrected readings louder than any app plays
         public bool AgcEnabled = false;
         public int AgcRelease = AppInfo.DefaultRelease;   // normalize: Windows-style release time 2 (short) … 7 (long)
         public int AgcMinVolume = 5;
@@ -158,7 +160,7 @@ namespace SoundBalancer
             "duck_trigger_boost_db", "agc_master_boost", "agc_master_boost_max_db", "duck_knee_db", "measure_mode",
             "smooth_volume", "latency_ms", "latency_samples", "agc_enabled", "agc_release", "agc_min_volume",
             "agc_gate_db", "active_enabled", "active_style", "target_apps", "default_target",
-            "active_attack_ms", "active_release_ms", "prefader_apps" };
+            "active_attack_ms", "active_release_ms", "prefader_apps", "fader_checked_apps", "loudness_cap" };
         static readonly string[] LegacyKeys = { "duck_percent", "threshold_dbfs", "control_mode", "comp_source", "comp_apps",
             "comp_default_enabled", "comp_default_threshold", "comp_default_ratio", "comp_attack_ms", "comp_release_ms", "knee_db" };
 
@@ -303,6 +305,7 @@ namespace SoundBalancer
             s.ActiveEnabled = IntBool(V("active_enabled"), true);
             s.AgcEnabled = IntBool(V("agc_enabled"), false);
             s.SmoothVolume = IntBool(V("smooth_volume"), true);
+            s.LoudnessCap = IntBool(V("loudness_cap"), true);
             s.AgcMasterBoost = IntBool(V("agc_master_boost"), false);
             s.RestoreMode = Str(V("restore_mode")) == "fixed" ? "fixed" : "original";
             s.ActiveStyle = Str(V("active_style")) == "comp" ? "comp" : "duck";
@@ -313,6 +316,7 @@ namespace SoundBalancer
             s.ProtectedAudioSessionIds = AsList(V("protected_audio_session_ids")).Select(Str).Where(n => n.Length > 0)
                 .Distinct().OrderBy(n => n, StringComparer.Ordinal).ToList();
             s.PreFaderApps = AsList(V("prefader_apps")).Select(Str).Where(n => n.Length > 0).Select(AppInfo.Fold).Distinct().ToList();
+            s.FaderCheckedApps = AsList(V("fader_checked_apps")).Select(Str).Where(n => n.Length > 0).Select(AppInfo.Fold).Distinct().ToList();
 
             var triggers = new List<TriggerCfg>();
             var rawThresholds = new List<object>();
@@ -463,6 +467,7 @@ namespace SoundBalancer
                 key.SetValue("excluded_process_names", s.ExcludedProcessNames.ToArray(), RegistryValueKind.MultiString);
                 key.SetValue("protected_audio_session_ids", s.ProtectedAudioSessionIds.ToArray(), RegistryValueKind.MultiString);
                 key.SetValue("prefader_apps", s.PreFaderApps.ToArray(), RegistryValueKind.MultiString);
+                key.SetValue("fader_checked_apps", s.FaderCheckedApps.ToArray(), RegistryValueKind.MultiString);
                 key.SetValue("trigger_apps", s.TriggerApps.Select(t => Json.Write(t.ToJson())).ToArray(), RegistryValueKind.MultiString);
                 I("duck_fade_ms", s.DuckFadeMs);
                 I("restore_fade_ms", s.RestoreFadeMs);
@@ -478,6 +483,7 @@ namespace SoundBalancer
                 I("duck_knee_db", s.DuckKneeDb);
                 S("measure_mode", s.MeasureMode);
                 B("smooth_volume", s.SmoothVolume);
+                B("loudness_cap", s.LoudnessCap);
                 I("latency_ms", s.LatencyMs);
                 I("latency_samples", s.LatencySamples);
                 B("agc_enabled", s.AgcEnabled);

@@ -183,6 +183,7 @@ namespace SoundBalancer.Tests
             if (setup != null) setup(s);
             InitEngine(s, TestKey);
             FixedLatencyS = 0.0;
+            ProbeEnabled = false;   // the wiggle would move every exact volume; its own tests turn it on
             MeterWindowS = 0.0;
             scanner = Scanner;
             Running = true;
@@ -854,11 +855,11 @@ namespace SoundBalancer.Tests
                 h.S.DefaultTarget.AgcTarget = -20;
                 return h;
             };
-            T("an app measured before its volume is found and not turned down further and further", () =>
+            T("an app measured before its volume is found and not turned down further and further [safeguard off]", () =>
             {
                 // Wuthering Waves: lowering it never showed on the meter, so normalize took it for louder and louder.
                 // Real play: game sound swings by several dB every fraction of a second and the volume glides.
-                var h = agc(s => { s.SmoothVolume = true; s.AgcMinVolume = 1; });
+                var h = agc(s => { s.SmoothVolume = true; s.AgcMinVolume = 1; s.LoudnessCap = false; });   // the fallback alone
                 FakeMeter m, n, l;
                 var game = h.AddApp("Game.exe", 1, out m, sourceDb: -20);
                 m.PreFader = true;
@@ -899,6 +900,54 @@ namespace SoundBalancer.Tests
                     A.True(back.PreFaderApps.Count == 1 && back.PreFaderApps[0] == "client-win64-shipping.exe", "kept");
                 }
                 finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(path, false); }
+            });
+            T("the volume wiggle tells an app measured before its volume apart, before it is turned down", () =>
+            {
+                var h = agc(s => { s.SmoothVolume = true; s.AgcMinVolume = 1; });
+                h.ProbeEnabled = true;
+                h.FixedLatencyS = 0.08; h.MeterWindowS = 0.1;
+                FakeMeter m, n, l;
+                var game = h.AddApp("Game.exe", 1, out m, sourceDb: -20, lag: 0.08, window: 0.1);
+                m.PreFader = true;
+                var normal = h.AddApp("Normal.exe", 2, out n, sourceDb: -20, lag: 0.08, window: 0.1);
+                var loud = h.AddApp("Loud.exe", 3, out l, sourceDb: -8, lag: 0.08, window: 0.1);
+                var rnd = new Random(5);   // (checked with 12 seeds: never wrong, a few take longer than this run)
+                Func<double> swing = () => (rnd.NextDouble() + rnd.NextDouble() + rnd.NextDouble() - 1.5) * 8.0;
+                double lowest = 0;
+                for (int i = 0; i < 3000; i++)
+                {
+                    m.SourceDb = -20 + swing(); n.SourceDb = -20 + swing(); l.SourceDb = -8 + swing();
+                    h.Run(0.1);
+                    lowest = Math.Min(lowest, Db(game.V));
+                }
+                A.True(h.S.PreFaderApps.Contains("game.exe"), "found");
+                A.False(h.S.FaderCheckedApps.Contains("game.exe"));
+                A.True(h.S.FaderCheckedApps.Contains("normal.exe") && !h.S.PreFaderApps.Contains("normal.exe"), "normal app checked");
+                A.True(h.S.FaderCheckedApps.Contains("loud.exe") && !h.S.PreFaderApps.Contains("loud.exe"), "loud app checked");
+                A.True(lowest > -17.0, "never pushed far down while checking: " + lowest.ToString("F1"));
+                A.True(Db(game.V) > -6.0, "back up once known: " + Db(game.V).ToString("F1"));
+                A.True(Db(loud.V) < -6.0, "the loud app is still turned down: " + Db(loud.V).ToString("F1"));
+                // checked apps are not wiggled again
+                m.SourceDb = n.SourceDb = l.SourceDb = -20; h.Run(5);
+                A.Near(Db(normal.V), 0.0, 0.3, "no more wiggling");
+            });
+            T("loudness safeguard: an unknown app measured before its volume stops going down", () =>
+            {
+                foreach (bool on in new[] { true, false })
+                {
+                    var h = agc(s => { s.SmoothVolume = true; s.AgcMinVolume = 1; s.LoudnessCap = on; });
+                    FakeMeter m;
+                    var game = h.AddApp("Game.exe", 1, out m, sourceDb: -10);
+                    m.PreFader = true;
+                    h.Run(3);
+                    if (on) A.Near(Db(game.V), -15.0, 1.0, "target −20, nothing louder than −5 believed");
+                    else A.True(Db(game.V) < -20.0, "without it the app sinks: " + Db(game.V).ToString("F1"));
+                }
+                // a really loud app is still read as it is
+                var h2 = agc(s => { s.LoudnessCap = true; });
+                var real = h2.AddApp("Real.exe", 1, sourceDb: -2);
+                h2.Run(3);
+                A.Near(Db(real.V), -15.0, 1.0, "known cost: an app louder than −5 is turned down as if it were −5");
             });
             T("normalize: a loud app is turned down within a second, a quiet one raised", () =>
             {

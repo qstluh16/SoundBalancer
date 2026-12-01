@@ -18,7 +18,7 @@ namespace SoundBalancer
 
         // pending values (written to the settings only on [저장])
         readonly Dictionary<string, double> nums = new Dictionary<string, double>();
-        readonly Check active, agc, masterBoost, smooth, startup, background;
+        readonly Check active, agc, masterBoost, smooth, startup, background, loudnessCap;
         readonly RadioGroup style, restoreMode, measure;
         string attackCurve, releaseCurve;
         Txt latencyLabel;
@@ -163,6 +163,13 @@ namespace SoundBalancer
             smooth = p3.Add(new Check("부드러운 볼륨 전환 (추천)", S.SmoothVolume), Ui.P(0, 3, 0, 3), false);
             Hint(p3, "볼륨을 한 번에 바꾸지 않고 잘게 나눠 미끄러지듯 바꿔서, 볼륨이 바뀔 때의 '툭툭' 소리를 " +
                      "줄입니다. 볼륨이 실제로 움직이는 동안에만 조금 더 자주 계산하므로 평소 부담은 같습니다.");
+            Section(p3, "소리 크기 보호");
+            loudnessCap = p3.Add(new Check("말이 안 되게 큰 측정값은 믿지 않기 (추천)", S.LoudnessCap), Ui.P(0, 3, 0, 3), false);
+            Hint(p3, "일부 게임(예: 명조)은 볼륨을 줄여도 측정되는 소리가 그대로라서, 줄일수록 더 크게 계산됩니다. " +
+                     "이 설정을 켜 두면 계산한 소리가 −5 LUFS(아주 시끄러운 음악 정도)보다 커도 그 이상은 믿지 " +
+                     "않아서, 그런 앱을 0까지 내려 버리지 않습니다. 사운드 밸런서는 앱마다 처음 한 번 볼륨을 " +
+                     "±1 dB 정도 살짝 흔들어 보고 그런 앱인지 알아내 기억하는데, 알아내는 동안(1~몇 분) 이 설정이 " +
+                     "앱을 지켜 줍니다. 대신 −5 LUFS보다 큰 앱은 −5인 것처럼 덜 줄어듭니다.");
             Section(p3, "반응 지연 (자동 측정)");
             latencyLabel = p3.Add(new Txt("", Theme.F(10), Theme.Ink, Theme.Surface));
             ShowLatency();
@@ -332,6 +339,7 @@ namespace SoundBalancer
             S.AgcEnabled = agc.Checked;
             S.MeasureMode = measure.Value;
             S.SmoothVolume = smooth.Checked;
+            S.LoudnessCap = loudnessCap.Checked;
             S.StartupEnabled = startup.Checked;
             S.BackgroundEnabled = background.Checked;
             S.RestoreMode = restoreMode.Value;

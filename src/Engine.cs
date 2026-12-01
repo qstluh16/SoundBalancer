@@ -28,6 +28,12 @@ namespace SoundBalancer
         public double DuckedAt = -1e9;                                // last time this app was ducked (normalize waits)
         public int FaderVotes;                                        // impossible loud readings in a row
         public double FaderCheckAt;
+        public double ProbeDb;                                        // our wiggle dip in force now (0 or −ProbeDipDb)
+        public double ProbePairAt = -1, ProbeBaseLo, ProbeBaseHi;     // current pair of wiggle steps (−1: none)
+        public bool ProbeDipFirst, ProbeDone;
+        public List<TimedValue> ProbeReadings = new List<TimedValue>();   // readings with our other moves taken off
+        public Ring ProbeBase = new Ring(40);                         // our gain without the wiggle, for that
+        public List<double> ProbeDiffs = new List<double>();
     }
 
     class OriginalVolume
@@ -671,6 +677,7 @@ namespace SoundBalancer
         const double CompPeakS = 0.5;        // size-proportional: judge the app by its loudest moment this recently
         const double SpreadMarginS = 0.25;   // latency error + volume glide allowed for when checking a reading (an app heard 0.2 s later than the learned delay misread ducked sound as loud at 0.12)
         const double ImpossibleLoudDb = 6.0;  // LUFS: louder than a full-scale signal, no app plays this
+        const double PlausibleMaxDb = -5.0;   // LUFS: about the loudest real music; the loudness safeguard caps readings here
         const double SpreadMaxDb = 3.0;      // readings taken while our gain moved more than this are not trusted
 
         /// <summary>Attack / release settings are "time to (almost) get there": a one-pole filter is 95 % done
@@ -803,6 +810,110 @@ namespace SoundBalancer
             RequestSave();
         }
 
+
+        // ── volume wiggle: tell an app measured before its volume apart without waiting for a runaway ──
+        const double ProbeDipDb = 2.0;       // the wiggle: steps of 0 and −2 dB (±1 dB around the middle), hard to hear
+        const double ProbeStepS = 0.3;       // each step lasts this long (game sound swings as much between short steps as long ones)
+        const int ProbeMinPairs = 20, ProbeMaxPairs = 600;
+        public bool ProbeEnabled = true;
+        readonly Random probeRandom = new Random(20261201);
+
+        /// <summary>An app nobody has checked yet gets its volume wiggled in pairs of steps (0 and −2 dB, random
+        /// order) while it plays and isn't ducked. If its reading drops with our dip, the meter hears it after its
+        /// volume; if not, before. We choose the pattern, so the game's own swings can't fake it (comparing with the
+        /// moves normalize makes could: those follow the sound). Game sound swings about 3 dB between steps, so
+        /// it takes some dozens to a few hundred pairs (one to a few minutes of sound; the loudness safeguard holds
+        /// the app up meanwhile); the result is remembered and never asked again.
+        /// Returns the dip to apply now.</summary>
+        double ProbeStep(AppState st, string ncf, bool hasLevel, double levelRaw, double now, double lag)
+        {
+            if (!ProbeEnabled || st.ProbeDone || S.PreFaderApps.Contains(ncf) || S.FaderCheckedApps.Contains(ncf))
+                return st.ProbeDb = 0.0;
+            double baseGain = st.AgcGain - st.Gr;
+            st.ProbeBase.Push(now, baseGain);
+            bool usable = hasLevel && levelRaw > AppInfo.MeterFloorDb + 6 && st.Gr < 0.05;
+            double settle = lag + MeterWindowS + 0.03;          // a reading shows one step only after this
+            if (st.ProbePairAt >= 0)
+            {
+                if (!usable) st.ProbePairAt = -1;                // the pair is dropped
+                else
+                {
+                    st.ProbeBaseLo = Math.Min(st.ProbeBaseLo, baseGain);
+                    st.ProbeBaseHi = Math.Max(st.ProbeBaseHi, baseGain);
+                    // normalize keeps nudging the volume; take its moves off (for an app measured before its volume
+                    // that adds noise but no bias: those moves never follow our random pattern)
+                    st.ProbeReadings.Add(new TimedValue(now, levelRaw - Dsp.WindowedGain(st.ProbeBase, now, lag, MeterWindowS)));
+                    if (now >= st.ProbePairAt + 2 * ProbeStepS + lag)
+                    {
+                        if (st.ProbeBaseHi - st.ProbeBaseLo <= 3.0)    // a big move (a duck starting) can't be taken off reliably
+                        {
+                            Func<int, List<double>> step = k => st.ProbeReadings
+                                .Where(p => p.T >= st.ProbePairAt + k * ProbeStepS + settle && p.T < st.ProbePairAt + (k + 1) * ProbeStepS + lag)
+                                .Select(p => p.V).ToList();
+                            var a = step(0); var b = step(1);
+                            if (a.Count >= 2 && b.Count >= 2)
+                            {
+                                Func<List<double>, double> energy = xs => 10.0 * Math.Log10(xs.Average(v => Math.Pow(10, v / 10.0)));
+                                double d = st.ProbeDipFirst ? energy(a) - energy(b) : energy(b) - energy(a);
+                                st.ProbeDiffs.Add(d);
+                                ProbeDecide(st, ncf);
+                            }
+                        }
+                        st.ProbePairAt = -1;
+                    }
+                }
+            }
+            if (st.ProbeDone) return st.ProbeDb = 0.0;
+            if (st.ProbePairAt < 0 && usable)
+            {
+                st.ProbePairAt = now;
+                st.ProbeDipFirst = probeRandom.Next(2) == 0;
+                st.ProbeReadings.Clear();
+                st.ProbeBaseLo = st.ProbeBaseHi = baseGain;
+            }
+            if (st.ProbePairAt < 0) return st.ProbeDb = 0.0;
+            double into = now - st.ProbePairAt;
+            int k2 = into < ProbeStepS ? 0 : into < 2 * ProbeStepS ? 1 : 2;
+            bool dip = k2 < 2 && (k2 == 0) == st.ProbeDipFirst;
+            return st.ProbeDb = dip ? -ProbeDipDb : 0.0;
+        }
+
+        void ProbeDecide(AppState st, string ncf)
+        {
+            var ds = st.ProbeDiffs;
+            int n = ds.Count;
+            if (n >= ProbeMinPairs)
+            {
+                // 20 % trimmed mean: game sound has sudden bursts that would swing a plain average
+                var s = ds.OrderBy(x => x).ToList();
+                int cut = n / 5;
+                var core = s.Skip(cut).Take(n - 2 * cut).ToList();
+                double mean = core.Average();
+                // winsorized spread for the standard error of the trimmed mean
+                double lo = core[0], hi = core[core.Count - 1];
+                var w = s.Select(x => Math.Max(lo, Math.Min(hi, x))).ToList();
+                double wm = w.Average();
+                double sd = Math.Sqrt(w.Sum(x => (x - wm) * (x - wm)) / (n - 1));
+                double se = Math.Max(sd, 0.3) / (0.6 * Math.Sqrt(n));
+                double mid = -ProbeDipDb / 2;
+                string how = " (" + n + " pairs, " + mean.ToString("F1", CultureInfo.InvariantCulture) + " dB)";
+                if (mean + 2.5 * se < mid)
+                {
+                    st.ProbeDone = true;
+                    S.FaderCheckedApps.Add(ncf);
+                    WriteDiagnostic("PROBE", "app='" + st.Name + "' follows its volume" + how);
+                    RequestSave();
+                }
+                else if (mean - 2.5 * se > mid)
+                {
+                    st.ProbeDone = true;
+                    S.PreFaderApps.Add(ncf);
+                    WriteDiagnostic("PREFADER", "app='" + st.Name + "' is measured before its volume (wiggle" + how + ")");
+                    RequestSave();
+                }
+            }
+            if (!st.ProbeDone && n >= ProbeMaxPairs) st.ProbeDone = true;   // undecided: try again next start
+        }
         // ── boost past 100 % (raise the master, take it back off every other app) ──
         public virtual IMasterVolume MasterFactory() { return new MasterVolume(); }
 
@@ -958,6 +1069,9 @@ namespace SoundBalancer
                 bool preFader = S.PreFaderApps.Contains(ncf);
                 if (!hasLevel || levelRaw <= KWeightedMeter.DeepFloorDb + 1.0) levelIn = AppInfo.MeterFloorDb;
                 else levelIn = Math.Max(AppInfo.MeterFloorDb, Math.Min(12.0, levelRaw - (preFader ? 0.0 : Dsp.WindowedGain(st.History, now, lag, MeterWindowS))));
+                // A corrected reading louder than any app plays means the meter didn't hear our volume (an app measured
+                // before it, not found yet): believe it no further, so normalize and ducking stop pushing it down.
+                if (S.LoudnessCap && !preFader && hasLevel) levelIn = Math.Min(levelIn, Math.Max(PlausibleMaxDb, levelRaw));
                 if (hasLevel) levelRaw = Math.Max(AppInfo.MeterFloorDb, levelRaw);   // the latency tracker works on the meter scale
                 st.Input = hasLevel ? levelIn : AppInfo.MeterFloorDb;
                 // While our own gain moved fast (the start of a duck), the corrected level is unreliable: the meter and
@@ -990,7 +1104,12 @@ namespace SoundBalancer
                     st.ActiveGr = Dsp.Smooth(st.ActiveGr, 0.0, dt, aAttack, aRelease);
                 }
                 st.Gr = Math.Min(AppInfo.MaxGrDb, st.ActiveGr);
-                // the gain really applied to this app's sessions (a raised master is taken back off them)
+                // (not a trigger app: its own processes are never adjusted, so a wiggle would only exist on paper)
+                if (((activeAllowed && activeOn) || (agcAllowed && agcOn)) && !triggerNames.Contains(ncf)) ProbeStep(st, ncf, hasLevel, levelRaw, now, lag);
+                else st.ProbeDb = 0.0;
+                // the wiggle stays out of the gain record: normalize and ducking must not react to it (they would move
+                // the volume in step with our pattern and blur the answer); it is only a ±1 dB flutter for them.
+                // The rest is the gain really applied to this app's sessions (a raised master is taken back off them).
                 st.History.Push(now, st.AgcGain - st.Gr - (st.OnMaster ? MasterBoost : 0.0));
                 if (hasLevel)
                 {
@@ -1037,7 +1156,7 @@ namespace SoundBalancer
                 else
                 {
                     gr = st.Gr;
-                    boost = st.AgcGain;
+                    boost = st.AgcGain + st.ProbeDb;
                     activePart = st.ActiveGr;
                 }
                 double factor = gr >= AppInfo.MaxGrDb - 0.01 ? 0.0 : Math.Pow(10, (boost - gr + extra) / 20.0);
