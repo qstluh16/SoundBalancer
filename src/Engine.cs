@@ -26,7 +26,7 @@ namespace SoundBalancer
         public double LastSeen;
         public double SteadyLevel = AppInfo.MeterFloorDb;            // last level read while our gain was steady
         public double DuckedAt = -1e9;                                // last time this app was ducked (normalize waits)
-        public int FaderVotes;                                        // + : its meter ignores our volume, − : it follows it
+        public int FaderVotes;                                        // impossible loud readings in a row
         public double FaderCheckAt;
     }
 
@@ -670,6 +670,7 @@ namespace SoundBalancer
         const double FadeSpanDb = 40.0;      // volume % fades move through this range; below it is inaudible anyway
         const double CompPeakS = 0.5;        // size-proportional: judge the app by its loudest moment this recently
         const double SpreadMarginS = 0.25;   // latency error + volume glide allowed for when checking a reading (an app heard 0.2 s later than the learned delay misread ducked sound as loud at 0.12)
+        const double ImpossibleLoudDb = 6.0;  // LUFS: louder than a full-scale signal, no app plays this
         const double SpreadMaxDb = 3.0;      // readings taken while our gain moved more than this are not trusted
 
         /// <summary>Attack / release settings are "time to (almost) get there": a one-pole filter is 95 % done
@@ -776,49 +777,30 @@ namespace SoundBalancer
 
         /// <summary>Some apps (seen with Wuthering Waves) reach the loopback meter before their session volume is
         /// applied. Taking our own gain off such a reading made the app look louder the more it was turned down, and
-        /// normalize / size-proportional ducking turned it down further and further. Each natural volume step votes
-        /// on which reading fits: the raw one (meter ignores our volume) or the corrected one. Checked every 0.25 s
-        /// over the last second whenever our gain moved (a runaway hits the minimum volume within a second and
-        /// then stops moving, so waiting for sharp steps saw it once at most).</summary>
+        /// normalize / size-proportional ducking pushed it down to the minimum volume. Telling them apart by how the
+        /// reading follows our gain failed on real play: normalize moves the gain because of the sound itself, and
+        /// game sound swings more than the gain moves in a second. What is certain: once such an app sits low, the
+        /// corrected reading claims it plays far louder than full scale, which no app can. Seen three times in a
+        /// row (1.5 s) with our gain steady, the app is remembered and its reading is used as-is.</summary>
         void VoteFader(AppState st, double now)
         {
             if (now < st.FaderCheckAt) return;
-            st.FaderCheckAt = now + 0.25;
+            st.FaderCheckAt = now + 0.5;
             string ncf = AppInfo.Fold(st.Name);
-            bool listed = S.PreFaderApps.Contains(ncf);
+            if (S.PreFaderApps.Contains(ncf)) return;
             var segment = st.Trace.Where(p => p.T >= now - 1.0).ToList();
-            if (segment.Count >= 10)
+            double lag = LatencyS();
+            bool impossible = false;
+            if (segment.Count >= 10 && Dsp.GainSpread(st.History, now, lag, 1.0, SpreadMarginS) <= SpreadMaxDb)
             {
-                var history = st.History;
-                var gains = segment.Select(p => Dsp.WindowedGain(history, p.T, LatencyS(), MeterWindowS)).ToList();
-                if (gains.Max() - gains.Min() >= 3.0)
-                {
-                    double raw = LatencyEstimator.PVariance(segment.Select(p => p.V).ToList());
-                    // the corrected reading at its best delay (0 … 0.5 s): a wrong delay guess must not pass a normal
-                    // app off as one that ignores its volume
-                    double corrected = double.MaxValue;
-                    for (int k = 0; k <= 10; k++)
-                    {
-                        double lag = k * 0.05;
-                        corrected = Math.Min(corrected, LatencyEstimator.PVariance(
-                            segment.Select(p => p.V - Dsp.WindowedGain(history, p.T, lag, MeterWindowS)).ToList()));
-                    }
-                    if (raw * 2.0 < corrected) st.FaderVotes = Math.Min(3, st.FaderVotes + 1);
-                    else if (corrected * 2.0 < raw) st.FaderVotes = Math.Max(-3, st.FaderVotes - 1);
-                }
+                double energy = 10.0 * Math.Log10(segment.Average(p => Math.Pow(10, p.V / 10.0)));
+                impossible = energy - Dsp.GainAt(st.History, now - lag) > ImpossibleLoudDb;
             }
-            if (!listed && st.FaderVotes >= 3)
-            {
-                S.PreFaderApps.Add(ncf);
-                WriteDiagnostic("PREFADER", "app='" + st.Name + "' is measured before its volume: our gain is no longer taken off");
-                RequestSave();
-            }
-            else if (listed && st.FaderVotes <= -3)
-            {
-                S.PreFaderApps.Remove(ncf);
-                WriteDiagnostic("PREFADER", "app='" + st.Name + "' follows its volume again");
-                RequestSave();
-            }
+            st.FaderVotes = impossible ? st.FaderVotes + 1 : 0;
+            if (st.FaderVotes < 3) return;
+            S.PreFaderApps.Add(ncf);
+            WriteDiagnostic("PREFADER", "app='" + st.Name + "' is measured before its volume: our gain is no longer taken off");
+            RequestSave();
         }
 
         // ── boost past 100 % (raise the master, take it back off every other app) ──

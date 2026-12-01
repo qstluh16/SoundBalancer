@@ -856,17 +856,26 @@ namespace SoundBalancer.Tests
             };
             T("an app measured before its volume is found and not turned down further and further", () =>
             {
-                // Wuthering Waves: lowering it never showed on the meter, so normalize took it for louder and louder
-                var h = agc(null);
-                FakeMeter m, n;
-                var game = h.AddApp("Game.exe", 1, out m, sourceDb: -10);
+                // Wuthering Waves: lowering it never showed on the meter, so normalize took it for louder and louder.
+                // Real play: game sound swings by several dB every fraction of a second and the volume glides.
+                var h = agc(s => { s.SmoothVolume = true; s.AgcMinVolume = 1; });
+                FakeMeter m, n, l;
+                var game = h.AddApp("Game.exe", 1, out m, sourceDb: -20);
                 m.PreFader = true;
-                var normal = h.AddApp("Normal.exe", 2, out n, sourceDb: -10);
-                h.Run(60);
+                var normal = h.AddApp("Normal.exe", 2, out n, sourceDb: -20);
+                var loud = h.AddApp("Loud.exe", 3, out l, sourceDb: -6);
+                var rnd = new Random(11);
+                Func<double> swing = () => (rnd.NextDouble() + rnd.NextDouble() + rnd.NextDouble() - 1.5) * 10.0;
+                for (int i = 0; i < 600; i++)
+                {
+                    m.SourceDb = -20 + swing(); n.SourceDb = -20 + swing(); l.SourceDb = -6 + swing();
+                    h.Run(0.1);
+                }
                 A.True(h.S.PreFaderApps.Contains("game.exe"), "found");
                 A.False(h.S.PreFaderApps.Contains("normal.exe"), "a normal app is not");
-                A.Near(Db(game.V), -10.0, 1.0, "at the target like any other app");
-                A.Near(Db(normal.V), -10.0, 1.0);
+                A.False(h.S.PreFaderApps.Contains("loud.exe"), "nor a very loud one turned well down");
+                A.True(Db(game.V) > -8.0, "not pushed down to the minimum: " + Db(game.V).ToString("F1"));
+                A.True(Db(loud.V) < -6.0, "the loud app is still turned down: " + Db(loud.V).ToString("F1"));
                 // saved: the next start knows it at once and size-proportional ducking gets it right from the start
                 var d = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 500; s.ActiveAttackMs = 1; s.ActiveReleaseMs = 150; s.DuckKneeDb = 0;
                                     s.PreFaderApps = new List<string> { "game.exe" }; });
