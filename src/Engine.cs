@@ -715,8 +715,11 @@ namespace SoundBalancer
                 st.HeldGr = 0.0;
                 return Dsp.Smooth(st.ActiveGr, 0.0, dt, attackS, releaseS);
             }
+            // the app went silent mid-duck (a pause in the game): keep the reduction. Letting it go made the next
+            // sound play at full volume until the meter heard it.
             double peak = levelIn;
             foreach (var p in st.Recent) if (now - p.T <= CompPeakS) peak = Math.Max(peak, p.V);
+            if (peak <= AppInfo.MeterFloorDb) return st.ActiveGr;
             st.CompLevel = peak;                              // shown on the app's row
             st.CompOver = peak - cfg.ActiveThreshold;
             // the app's minimum volume: never reduced by more than this (0 % = no floor)

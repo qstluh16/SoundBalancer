@@ -496,6 +496,19 @@ namespace SoundBalancer.Tests
                 trig.Level = -60; h.Run(0.9); A.Greater(h.St("spotify.exe").ActiveGr, 14.5);
                 h.Run(0.6); A.Less(h.St("spotify.exe").ActiveGr, 5.0);
             });
+            T("size-proportional keeps the reduction while the app is silent", () =>
+            {
+                // the game paused while the friend kept talking: the next sound used to play at full volume
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 500; s.ActiveAttackMs = 1; s.ActiveReleaseMs = 500; s.DuckKneeDb = 0; });
+                var trig = h.Discord();
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 20; });
+                FakeMeter m;
+                var vol = h.AddApp("Game.exe", 42, out m, sourceDb: -20);
+                trig.Level = -20; h.Run(1); A.Places(vol.V, 0.1, 3);
+                m.SourceDb = -70; h.Run(1.5); A.Places(vol.V, 0.1, 3, "held through the pause");
+                m.SourceDb = -45; h.Run(2); A.Greater(vol.V, 0.9, "a quiet (not silent) app is let go as before");
+                trig.Level = -60; m.SourceDb = -70; h.Run(2); A.Places(vol.V, 1.0, 3, "back when the duck ends");
+            });
             T("size-proportional minimum volume", () =>
             {
                 var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 500; s.ActiveAttackMs = 1; s.ActiveReleaseMs = 150; s.DuckKneeDb = 0; });

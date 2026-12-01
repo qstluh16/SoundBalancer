@@ -229,6 +229,7 @@ namespace SoundBalancer
         {
             IntPtr parameters = Marshal.AllocHGlobal(12);
             IntPtr prop = Marshal.AllocHGlobal(24);
+            IActivateAudioInterfaceAsyncOperation operation = null;
             try
             {
                 Marshal.WriteInt32(parameters, 0, 1);       // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
@@ -239,7 +240,6 @@ namespace SoundBalancer
                 Marshal.WriteInt32(prop, 8, 12);            // cbSize
                 Marshal.WriteIntPtr(prop, 16, parameters);  // pBlobData (x64 layout)
                 var handler = new ActivationHandler();
-                IActivateAudioInterfaceAsyncOperation operation;
                 Native.ActivateAudioInterfaceAsync("VAD\\Process_Loopback", Native.IID_IAudioClient, prop, handler, out operation);
                 if (!handler.Done.WaitOne(3000)) throw new Exception("activation did not complete");
                 int hr;
@@ -250,6 +250,7 @@ namespace SoundBalancer
             }
             finally
             {
+                Native.Release(operation);    // one leaked per capture start otherwise
                 Marshal.FreeHGlobal(prop);
                 Marshal.FreeHGlobal(parameters);
             }

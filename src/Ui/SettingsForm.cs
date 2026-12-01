@@ -156,7 +156,7 @@ namespace SoundBalancer
             p3.Add(new FlatButton("📖  사용 설명서 열기", () => app.OpenManual(this), "soft"), default(Padding), false);
             Section(p3, "소리 크기 측정 방식");
             p3.Add(new Radio(measure, "lufs", "LUFS (체감 음량)  — 사람 귀가 느끼는 크기에 맞춰 잼 (추천)"), Ui.P(0, 2, 0, 2), false);
-            p3.Add(new Radio(measure, "rms", "RMS (단순 dB)  — 모든 주파수를 똑같이 취급 (2.5 이전 방식)"), Ui.P(0, 2, 0, 2), false);
+            p3.Add(new Radio(measure, "rms", "RMS (단순 dB)  — 모든 주파수를 똑같이 취급"), Ui.P(0, 2, 0, 2), false);
             Hint(p3, "LUFS는 귀가 둔한 낮은 저음은 덜, 귀가 예민한 고음은 더 크게 칩니다. 같은 소리라도 RMS보다 " +
                      "2~3 정도 큰 숫자가 나오므로, 방식을 바꾸면 트레숄드와 목표 음량을 그만큼 다시 맞춰 주세요.");
             Section(p3, "볼륨 전환");
