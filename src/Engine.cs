@@ -26,6 +26,8 @@ namespace SoundBalancer
         public double LastSeen;
         public double SteadyLevel = AppInfo.MeterFloorDb;            // last level read while our gain was steady
         public double DuckedAt = -1e9;                                // last time this app was ducked (normalize waits)
+        public int FaderVotes;                                        // + : its meter ignores our volume, − : it follows it
+        public double FaderCheckAt;
     }
 
     class OriginalVolume
@@ -764,10 +766,58 @@ namespace SoundBalancer
             st.LatEvent = null;
             st.LatCooldown = now + 2.0;
             var segment = st.Trace.Where(p => evt - 0.4 <= p.T && p.T <= evt + 0.6).ToList();
-            if (!FixedLatencyS.HasValue)
+            // an app measured before its volume can't teach the latency
+            if (!FixedLatencyS.HasValue && !S.PreFaderApps.Contains(AppInfo.Fold(st.Name)))
             {
                 double? lag = Latency.Analyze(segment, history.ToList());
                 if (lag.HasValue) LearnLatency(lag.Value);
+            }
+        }
+
+        /// <summary>Some apps (seen with Wuthering Waves) reach the loopback meter before their session volume is
+        /// applied. Taking our own gain off such a reading made the app look louder the more it was turned down, and
+        /// normalize / size-proportional ducking turned it down further and further. Each natural volume step votes
+        /// on which reading fits: the raw one (meter ignores our volume) or the corrected one. Checked every 0.25 s
+        /// over the last second whenever our gain moved (a runaway hits the minimum volume within a second and
+        /// then stops moving, so waiting for sharp steps saw it once at most).</summary>
+        void VoteFader(AppState st, double now)
+        {
+            if (now < st.FaderCheckAt) return;
+            st.FaderCheckAt = now + 0.25;
+            string ncf = AppInfo.Fold(st.Name);
+            bool listed = S.PreFaderApps.Contains(ncf);
+            var segment = st.Trace.Where(p => p.T >= now - 1.0).ToList();
+            if (segment.Count >= 10)
+            {
+                var history = st.History;
+                var gains = segment.Select(p => Dsp.WindowedGain(history, p.T, LatencyS(), MeterWindowS)).ToList();
+                if (gains.Max() - gains.Min() >= 3.0)
+                {
+                    double raw = LatencyEstimator.PVariance(segment.Select(p => p.V).ToList());
+                    // the corrected reading at its best delay (0 … 0.5 s): a wrong delay guess must not pass a normal
+                    // app off as one that ignores its volume
+                    double corrected = double.MaxValue;
+                    for (int k = 0; k <= 10; k++)
+                    {
+                        double lag = k * 0.05;
+                        corrected = Math.Min(corrected, LatencyEstimator.PVariance(
+                            segment.Select(p => p.V - Dsp.WindowedGain(history, p.T, lag, MeterWindowS)).ToList()));
+                    }
+                    if (raw * 2.0 < corrected) st.FaderVotes = Math.Min(3, st.FaderVotes + 1);
+                    else if (corrected * 2.0 < raw) st.FaderVotes = Math.Max(-3, st.FaderVotes - 1);
+                }
+            }
+            if (!listed && st.FaderVotes >= 3)
+            {
+                S.PreFaderApps.Add(ncf);
+                WriteDiagnostic("PREFADER", "app='" + st.Name + "' is measured before its volume: our gain is no longer taken off");
+                RequestSave();
+            }
+            else if (listed && st.FaderVotes <= -3)
+            {
+                S.PreFaderApps.Remove(ncf);
+                WriteDiagnostic("PREFADER", "app='" + st.Name + "' follows its volume again");
+                RequestSave();
             }
         }
 
@@ -922,15 +972,17 @@ namespace SoundBalancer
                 double levelIn;
                 // (read below the −60 floor: a turned-down app can measure under −60 and still be playing; treating
                 // that as silence made size-proportional ducking let go and grab again)
+                // (an app measured before its volume already reads as at its own slider: nothing to take off)
+                bool preFader = S.PreFaderApps.Contains(ncf);
                 if (!hasLevel || levelRaw <= KWeightedMeter.DeepFloorDb + 1.0) levelIn = AppInfo.MeterFloorDb;
-                else levelIn = Math.Max(AppInfo.MeterFloorDb, Math.Min(12.0, levelRaw - Dsp.WindowedGain(st.History, now, lag, MeterWindowS)));
+                else levelIn = Math.Max(AppInfo.MeterFloorDb, Math.Min(12.0, levelRaw - (preFader ? 0.0 : Dsp.WindowedGain(st.History, now, lag, MeterWindowS))));
                 if (hasLevel) levelRaw = Math.Max(AppInfo.MeterFloorDb, levelRaw);   // the latency tracker works on the meter scale
                 st.Input = hasLevel ? levelIn : AppInfo.MeterFloorDb;
                 // While our own gain moved fast (the start of a duck), the corrected level is unreliable: the meter and
                 // our record of the gain are a few ms apart, so a quick 18 dB step reads as an 18 dB louder app.
                 // Those readings made the level measuring take apps for far too loud, and made size-proportional
                 // ducking grab harder than it should. Such readings are skipped.
-                bool steady = Dsp.GainSpread(st.History, now, lag, MeterWindowS, SpreadMarginS) <= SpreadMaxDb;
+                bool steady = preFader || Dsp.GainSpread(st.History, now, lag, MeterWindowS, SpreadMarginS) <= SpreadMaxDb;
                 if (steady || levelIn <= AppInfo.MeterFloorDb) st.SteadyLevel = levelIn;
 
                 // Normalize never learns from ducked sound: while the app is ducked, and until the meter can no longer
@@ -958,7 +1010,11 @@ namespace SoundBalancer
                 st.Gr = Math.Min(AppInfo.MaxGrDb, st.ActiveGr);
                 // the gain really applied to this app's sessions (a raised master is taken back off them)
                 st.History.Push(now, st.AgcGain - st.Gr - (st.OnMaster ? MasterBoost : 0.0));
-                if (hasLevel) TrackLatency(st, levelRaw, now);
+                if (hasLevel)
+                {
+                    TrackLatency(st, levelRaw, now);
+                    VoteFader(st, now);
+                }
             }
 
             UpdateMaster(masterRoom);

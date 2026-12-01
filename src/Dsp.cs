@@ -146,7 +146,7 @@ namespace SoundBalancer
             for (int i = 0; i < Math.Min(samples, 3); i++) values.Enqueue(initialS);   // a saved value can be outvoted
         }
 
-        static double PVariance(List<double> xs)
+        public static double PVariance(List<double> xs)
         {
             double mean = xs.Average();
             return xs.Sum(x => (x - mean) * (x - mean)) / xs.Count;

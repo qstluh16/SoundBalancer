@@ -105,6 +105,7 @@ namespace SoundBalancer.Tests
         readonly FakeVolume volume;
         readonly FakeScanner scanner;
         public double SourceDb, Lag, Window;
+        public bool PreFader;      // like Wuthering Waves: the meter hears the app before its session volume
 
         public FakeMeter(FakeClock clock, FakeVolume volume, double sourceDb, double lag, double window, FakeScanner scanner)
         {
@@ -130,7 +131,7 @@ namespace SoundBalancer.Tests
                     gain = 10 * Math.Log10(power / steps);
                 }
                 double own = scanner != null && scanner.Own.HasValue && scanner.Own.Value > 0 ? scanner.Own.Value : 1.0;
-                return SourceDb + gain + 20 * Math.Log10(own);
+                return SourceDb + (PreFader ? 0.0 : gain) + 20 * Math.Log10(own);
             }
         }
         public bool Alive { get { return true; } }
@@ -853,6 +854,30 @@ namespace SoundBalancer.Tests
                 h.S.DefaultTarget.AgcTarget = -20;
                 return h;
             };
+            T("an app measured before its volume is found and not turned down further and further", () =>
+            {
+                // Wuthering Waves: lowering it never showed on the meter, so normalize took it for louder and louder
+                var h = agc(null);
+                FakeMeter m, n;
+                var game = h.AddApp("Game.exe", 1, out m, sourceDb: -10);
+                m.PreFader = true;
+                var normal = h.AddApp("Normal.exe", 2, out n, sourceDb: -10);
+                h.Run(60);
+                A.True(h.S.PreFaderApps.Contains("game.exe"), "found");
+                A.False(h.S.PreFaderApps.Contains("normal.exe"), "a normal app is not");
+                A.Near(Db(game.V), -10.0, 1.0, "at the target like any other app");
+                A.Near(Db(normal.V), -10.0, 1.0);
+                // saved: the next start knows it at once and size-proportional ducking gets it right from the start
+                var d = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 500; s.ActiveAttackMs = 1; s.ActiveReleaseMs = 150; s.DuckKneeDb = 0;
+                                    s.PreFaderApps = new List<string> { "game.exe" }; });
+                var trig = d.Discord();
+                d.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 20; });
+                FakeMeter dm;
+                var dv = d.AddApp("Game.exe", 1, out dm, sourceDb: -20);
+                dm.PreFader = true;
+                trig.Level = -20; d.Run(3);
+                A.Places(dv.V, 0.1, 3, "limiter at −40 for a −20 app: 10 %, not less");
+            });
             T("normalize: a loud app is turned down within a second, a quiet one raised", () =>
             {
                 var h = agc(null);
