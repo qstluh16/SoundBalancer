@@ -887,6 +887,19 @@ namespace SoundBalancer.Tests
                 trig.Level = -20; d.Run(3);
                 A.Places(dv.V, 0.1, 3, "limiter at −40 for a −20 app: 10 %, not less");
             });
+            T("an app found measured before its volume is still known after a restart", () =>
+            {
+                const string path = @"Software\SoundBalancerCsTestPrefader";
+                try
+                {
+                    var s = Config.Load(path);
+                    s.PreFaderApps = new List<string> { "client-win64-shipping.exe" };
+                    Config.Write(s, path);
+                    var back = Config.Load(path);
+                    A.True(back.PreFaderApps.Count == 1 && back.PreFaderApps[0] == "client-win64-shipping.exe", "kept");
+                }
+                finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(path, false); }
+            });
             T("normalize: a loud app is turned down within a second, a quiet one raised", () =>
             {
                 var h = agc(null);
