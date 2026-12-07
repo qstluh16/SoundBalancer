@@ -13,7 +13,7 @@ namespace SoundBalancer
     static class AppInfo
     {
         public const string Name = "사운드 밸런서";
-        // Semantic Versioning (MAJOR.MINOR.PATCH), shown as "v1.1.0". For this app the "public API" is what a
+        // Semantic Versioning (MAJOR.MINOR.PATCH), shown as "v1.1.1". For this app the "public API" is what a
         // user already has: saved settings and measurements, the features and options on screen, and what each
         // setting does. Versions only ever go up.
         //   MAJOR — breaks that: saved settings or measurements are lost or must be redone, a feature or option is
@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.1.0";
+        public const string Version = "1.1.1";
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };

@@ -1,5 +1,5 @@
 ﻿// Generates app_icon.ico (PNG-compressed, 16/24/32/48/64/256 px) and an optional 256 px preview.
-// Design: iOS-style tile (corner radius 22.37 % of the side, blue gradient) with three white mixer faders.
+// Design: iOS-style tile (corner radius 22.37 % of the side, blue gradient) with a white speaker and a down arrow.
 // Copied from hangul_auto/tools/MakeIcon.cs (same ICO writer); only Draw() differs.
 // Build: csc /r:System.Drawing.dll MakeIcon.cs, then MakeIcon.exe ../app_icon.ico icon_preview.png
 using System;
@@ -34,19 +34,18 @@ static class MakeIcon
             using (var tile = RoundRect(0, 0, f - 0.5f, f - 0.5f, f * 0.2237f))
             using (var bg = new LinearGradientBrush(new RectangleF(0, 0, f, f), Color.FromArgb(90, 200, 250), Color.FromArgb(0, 102, 255), 90f))
                 g.FillPath(bg, tile);
-            // three faders: track + knob; small sizes use thicker shapes so they stay readable
+            // a speaker and a down arrow: "turns the sound down"; small sizes get a bolder arrow so it stays readable
             bool small = size <= 32;
-            float[] xs = { 0.30f, 0.50f, 0.70f }, knobs = { 0.60f, 0.36f, 0.50f };
-            float top = f * 0.24f, bottom = f * 0.76f, tw = f * (small ? 0.07f : 0.045f), kw = f * (small ? 0.17f : 0.15f), kh = f * (small ? 0.12f : 0.085f);
-            using (var track = new SolidBrush(Color.FromArgb(small ? 150 : 115, 255, 255, 255)))
-            using (var shadow = new SolidBrush(Color.FromArgb(45, 0, 40, 120)))
-                for (int i = 0; i < 3; i++)
-                {
-                    float x = f * xs[i], y = f * knobs[i];
-                    using (var t = RoundRect(x - tw / 2, top, tw, bottom - top, tw / 2)) g.FillPath(track, t);
-                    if (!small) using (var s = RoundRect(x - kw / 2, y - kh / 2 + f * 0.012f, kw, kh, kh / 2)) g.FillPath(shadow, s);
-                    using (var k = RoundRect(x - kw / 2, y - kh / 2, kw, kh, kh / 2)) g.FillPath(Brushes.White, k);
-                }
+            using (var speaker = new GraphicsPath())
+            {
+                speaker.AddPolygon(new[] {
+                    new PointF(f * 0.14f, f * 0.39f), new PointF(f * 0.27f, f * 0.39f), new PointF(f * 0.47f, f * 0.22f),
+                    new PointF(f * 0.47f, f * 0.78f), new PointF(f * 0.27f, f * 0.61f), new PointF(f * 0.14f, f * 0.61f) });
+                g.FillPath(Brushes.White, speaker);
+            }
+            float cx = f * 0.71f, shaft = f * (small ? 0.12f : 0.09f), head = f * (small ? 0.30f : 0.26f);
+            using (var s = RoundRect(cx - shaft / 2, f * 0.22f, shaft, f * 0.36f, shaft / 2)) g.FillPath(Brushes.White, s);
+            g.FillPolygon(Brushes.White, new[] { new PointF(cx - head / 2 - f * 0.02f, f * 0.52f), new PointF(cx + head / 2 + f * 0.02f, f * 0.52f), new PointF(cx, f * 0.78f) });
         }
         return bmp;
     }

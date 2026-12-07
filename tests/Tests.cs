@@ -618,6 +618,20 @@ namespace SoundBalancer.Tests
                 var vol = h.AddApp("Spotify.exe", 42);
                 return Tuple.Create(h, trig, vol);
             };
+            T("a big cut glides longer, in small steps (no 'thump')", () =>
+            {
+                var x = vc(true);
+                x.Item1.Run(0.2);
+                x.Item2.Level = -20;
+                int start = x.Item3.Log.Count;
+                x.Item1.Run(0.4);
+                var steps = x.Item3.Log.Skip(start).ToList();
+                double first = steps.First().T, last = steps.First(p => p.V <= 0.1005).T;
+                A.True(last - first >= 0.09, "20 dB down takes at least 0.09 s: " + (last - first).ToString("F3"));
+                double jump = 0, prev = 1.0;
+                foreach (var p in steps) { jump = Math.Max(jump, Math.Abs(p.V - prev)); prev = p.V; }
+                A.True(jump <= 0.12, "no single step bigger than 0.12: " + jump.ToString("F3"));
+            });
             T("smooth glides and stops", () =>
             {
                 var x = vc(true);

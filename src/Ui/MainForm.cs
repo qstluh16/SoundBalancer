@@ -18,6 +18,15 @@ namespace SoundBalancer
         public override void RequestSave() { if (Form != null) Form.ScheduleSave(); }
         protected override object Schedule(int ms, Action action) { return Ui.After(ms, action); }
         protected override void Cancel(object job) { Ui.Cancel(job); }
+        bool fine;
+        [System.Runtime.InteropServices.DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+        [System.Runtime.InteropServices.DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+        protected override void FineTimer(bool on)
+        {
+            if (on == fine) return;
+            fine = on;
+            if (on) timeBeginPeriod(1); else timeEndPeriod(1);
+        }
     }
 
     class AppChoice
@@ -34,7 +43,8 @@ namespace SoundBalancer
         public readonly UiEngine E = new UiEngine();
         public Settings S { get { return E.S; } }
         HBox header, chips, footer;
-        ScrollHost body;
+        ScrollHost body, left;     // right: apps to adjust, left: apps to listen to
+        Panel divider;
         FlatButton toggleButton;
         Txt stateDot, statusLabel;
         VBox triggerList, targetList;
@@ -59,10 +69,10 @@ namespace SoundBalancer
             Font = Theme.F(10);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             var area = Screen.PrimaryScreen.WorkingArea;
-            int w = Math.Min(Theme.Px(620), area.Width - 40), h = Math.Min(Theme.Px(800), area.Height - 80);
+            int w = Math.Min(Theme.Px(1120), area.Width - 40), h = Math.Min(Theme.Px(720), area.Height - 80);
             StartPosition = FormStartPosition.Manual;
             SetBounds(area.Left + (area.Width - w) / 2, area.Top + Math.Max(0, (area.Height - h) / 2 - 20), w, h);
-            MinimumSize = new Size(Theme.Px(500), Theme.Px(480));
+            MinimumSize = new Size(Theme.Px(820), Theme.Px(480));
             DoubleBuffered = true;
 
             E.Form = this;
@@ -93,7 +103,11 @@ namespace SoundBalancer
             footer.SetBounds(0, h - fh, w, fh);
             footer.DoLayout();
             int top = hh + Theme.Px(6);
-            body.SetBounds(0, top, w, Math.Max(0, h - top - fh));
+            int bh = Math.Max(0, h - top - fh), lw = w * 2 / 5;
+            left.SetBounds(0, top, lw, bh);
+            left.Relayout();
+            divider.SetBounds(lw, top + Theme.Px(8), 1, Math.Max(0, bh - Theme.Px(16)));
+            body.SetBounds(lw + 1, top, w - lw - 1, bh);
             body.Relayout();
             header.Invalidate(true);
             footer.Invalidate(true);
@@ -128,6 +142,10 @@ namespace SoundBalancer
             statusLabel = statusBox.Fill(new Txt("준비됨", Theme.F(9), Theme.Muted, Theme.Surface, true), Ui.P(6, 0, 0, 0), top: true);
 
             body = new ScrollHost(Theme.Bg);
+            left = new ScrollHost(Theme.Bg);
+            divider = new Panel { BackColor = Theme.Border };
+            Controls.Add(left);
+            Controls.Add(divider);
             Controls.Add(body);
             Controls.Add(header);
             Controls.Add(footer);
@@ -167,6 +185,8 @@ namespace SoundBalancer
 
         public void BuildBody()
         {
+            left.Content.SuspendLayout();
+            left.Content.ClearItems();
             body.Content.SuspendLayout();
             body.Content.ClearItems();
             triggerMeters = new Dictionary<string, TriggerRow>();
@@ -174,23 +194,27 @@ namespace SoundBalancer
             defaultReadout = defaultAgcLabel = null;
             appBox = targetBox = null;
             RefreshChips();
+            left.Content.Add(new Panel { Height = Theme.Px(4), BackColor = Theme.Bg });
             body.Content.Add(new Panel { Height = Theme.Px(4), BackColor = Theme.Bg });
             if (S.ActiveEnabled) BuildTriggerCard();
+            else MakeCard(left, "감지 대상 앱").Add(Ui.Wrap("더킹이 꺼져 있어서 지금은 쓰지 않습니다. 위의 더킹 스위치를 누르면 켜집니다."), Ui.P(0, 4, 0, 0));
             BuildTargetCard();
             if (!E.AnyFeatureOn())
             {
-                var card = MakeCard("모든 기능이 꺼져 있습니다");
+                var card = MakeCard(body, "모든 기능이 꺼져 있습니다");
                 card.Add(Ui.Wrap("위의 더킹 · 노멀라이즈 스위치를 눌러 켜세요. 사용법은 ⚙ 설정 → 일반 → 사용 설명서에 있습니다."), Ui.P(0, 4, 0, 0));
             }
+            left.Content.ResumeLayout(false);
             body.Content.ResumeLayout(false);
             UpdateIdleMeters();
             Relayout();
+            left.ScrollTop();
             body.ScrollTop();
         }
 
-        VBox MakeCard(string title, string subtitle = null, string badge = null, Color? badgeFg = null, Color? badgeBg = null)
+        VBox MakeCard(ScrollHost host, string title, string subtitle = null, string badge = null, Color? badgeFg = null, Color? badgeBg = null)
         {
-            var card = body.Content.Add(new VBox(Theme.Surface) { BorderColor = Theme.Border, Padding = Ui.P(16, 14, 16, 14) }, Ui.P(16, 0, 16, 12));
+            var card = host.Content.Add(new VBox(Theme.Surface) { BorderColor = Theme.Border, Padding = Ui.P(16, 14, 16, 14) }, Ui.P(16, 0, 16, 12));
             var head = card.Add(new HBox(Theme.Surface));
             head.Left(new Txt(title, Theme.F(11, true), Theme.Ink, Theme.Surface));
             if (badge != null)
@@ -201,7 +225,7 @@ namespace SoundBalancer
 
         void BuildTriggerCard()
         {
-            var card = MakeCard("감지 대상 앱", "이 앱(예: 디스코드)이나 내 마이크에서 소리가 나면 아래 앱들의 소리를 줄입니다.",
+            var card = MakeCard(left, "감지 대상 앱", "이 앱(예: 디스코드)이나 내 마이크에서 소리가 나면 오른쪽 앱들의 소리를 줄입니다.",
                                 "더킹", Theme.Accent, Theme.AccentSoft);
             var row = card.Add(new HBox(Theme.Surface));
             row.Right(new FlatButton("추가", AddTriggerApp, "soft", null, 14, 5), Ui.P(6, 0, 0, 0));
@@ -210,7 +234,7 @@ namespace SoundBalancer
             FillAppBox();
             var micRow = card.Add(new HBox(Theme.Surface), Ui.P(0, 6, 0, 0));
             micRow.Left(new FlatButton("🎤  내 마이크 추가", AddMicTrigger, "secondary", null, 12, 4));
-            micRow.Left(Ui.Label("내가 말할 때도 소리를 줄이려면 추가하세요."), Ui.P(8, 0, 0, 0));
+            card.Add(Ui.Wrap("내가 말할 때도 소리를 줄이려면 추가하세요."), Ui.P(0, 4, 0, 0));
             triggerList = card.Add(new VBox(Theme.Surface), Ui.P(0, 10, 0, 0));
             RefreshTriggerList();
         }
@@ -255,7 +279,7 @@ namespace SoundBalancer
                     : "더킹: 감지 대상 앱이 자기 트레숄드를 넘는 동안, 이 앱 소리 중 이 앱의 트레숄드를 넘는 부분을 비율만큼 줄입니다.");
             if (S.AgcEnabled) parts.Add("노멀라이즈: Windows의 음량 평준화처럼 앱 소리 크기를 계속 들으면서, 목표 음량보다 크면 " +
                                         "빨리 줄이고 작으면 천천히 키웁니다. 앱마다 따로 맞춥니다.");
-            var card = MakeCard("조절 대상 앱", parts.Count > 0 ? string.Join("\n", parts) : null);
+            var card = MakeCard(body, "조절 대상 앱", parts.Count > 0 ? string.Join("\n", parts) : null);
             var row = card.Add(new HBox(Theme.Surface));
             row.Right(new FlatButton("추가", AddTargetApp, "soft", null, 14, 5), Ui.P(6, 0, 0, 0));
             row.Right(new FlatButton("↻", () => RefreshApps(), "secondary", Theme.F(11), 10, 3), Ui.P(6, 0, 0, 0));

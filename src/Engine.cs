@@ -70,6 +70,7 @@ namespace SoundBalancer
         public const int TickMs = 50;
         const double ScanS = 0.3;            // look for new audio sessions this often
         const double RampS = 0.045;          // smooth mode: glide to each tick's volume over this time
+        const double MaxRampS = 0.15;        // the longest glide (a big cut)
         const int RampStepMs = 10;
         const double DefaultLatencyS = 0.07;
         const double RecheckS = 0.25;        // unchanged adjusted sessions: re-read the mixer this often
@@ -139,6 +140,9 @@ namespace SoundBalancer
         public virtual void SetStatus(string text) { }
         public virtual void RequestSave() { }
         protected virtual object Schedule(int ms, Action action) { return null; }
+        /// <summary>Windows timers tick every 15.6 ms by default, so a glide came out in 2–3 big steps; the window asks
+        /// for 1 ms timing while a glide runs (only then: it costs power).</summary>
+        protected virtual void FineTimer(bool on) { }
         protected virtual void Cancel(object job) { }
 
         public void InitEngine(Settings settings, string regPath = null)
@@ -676,6 +680,7 @@ namespace SoundBalancer
         const double FadeSpanDb = 40.0;      // volume % fades move through this range; below it is inaudible anyway
         const double CompPeakS = 0.5;        // size-proportional: judge the app by its loudest moment this recently
         const double SpreadMarginS = 0.25;   // latency error + volume glide allowed for when checking a reading (an app heard 0.2 s later than the learned delay misread ducked sound as loud at 0.12)
+        double SpreadMargin() { return SpreadMarginS + (S.SmoothVolume ? MaxRampS - RampS : 0.0); }   // a long glide is still moving
         const double ImpossibleLoudDb = 6.0;  // LUFS: louder than a full-scale signal, no app plays this
         const double PlausibleMaxDb = -5.0;   // LUFS: about the loudest real music; the loudness safeguard caps readings here
         const double SpreadMaxDb = 3.0;      // readings taken while our gain moved more than this are not trusted
@@ -798,7 +803,7 @@ namespace SoundBalancer
             var segment = st.Trace.Where(p => p.T >= now - 1.0).ToList();
             double lag = LatencyS();
             bool impossible = false;
-            if (segment.Count >= 10 && Dsp.GainSpread(st.History, now, lag, 1.0, SpreadMarginS) <= SpreadMaxDb)
+            if (segment.Count >= 10 && Dsp.GainSpread(st.History, now, lag, 1.0, SpreadMargin()) <= SpreadMaxDb)
             {
                 double energy = 10.0 * Math.Log10(segment.Average(p => Math.Pow(10, p.V / 10.0)));
                 impossible = energy - Dsp.GainAt(st.History, now - lag) > ImpossibleLoudDb;
@@ -1078,7 +1083,7 @@ namespace SoundBalancer
                 // our record of the gain are a few ms apart, so a quick 18 dB step reads as an 18 dB louder app.
                 // Those readings made the level measuring take apps for far too loud, and made size-proportional
                 // ducking grab harder than it should. Such readings are skipped.
-                bool steady = preFader || Dsp.GainSpread(st.History, now, lag, MeterWindowS, SpreadMarginS) <= SpreadMaxDb;
+                bool steady = preFader || Dsp.GainSpread(st.History, now, lag, MeterWindowS, SpreadMargin()) <= SpreadMaxDb;
                 if (steady || levelIn <= AppInfo.MeterFloorDb) st.SteadyLevel = levelIn;
 
                 // Normalize never learns from ducked sound: while the app is ducked, and until the meter can no longer
@@ -1086,7 +1091,7 @@ namespace SoundBalancer
                 // the reading for the duck works on paper, but any timing or level error would be taken for the
                 // game's own loudness and raise it as soon as the duck ends.
                 if (st.Gr > 0.05) st.DuckedAt = now;                // last tick's reduction is still being heard
-                bool clean = now - st.DuckedAt > lag + MeterWindowS + SpreadMarginS;
+                bool clean = now - st.DuckedAt > lag + MeterWindowS + SpreadMargin();
 
                 // normalize comes first; size-proportional ducking sees the level after it
                 st.AgcGain = AgcGain(st, cfg, agcAllowed && agcOn, levelIn, steady && clean, dt);
@@ -1302,15 +1307,18 @@ namespace SoundBalancer
             }
             Ramp ramp;
             if (Ramps.TryGetValue(sid, out ramp) && Math.Abs(ramp.Target - target) < 0.0005) return current;   // already gliding
-            Ramps[sid] = new Ramp { Vol = vol, Start = current, Target = target, T0 = Now(), Dur = RampS, Written = current };
-            if (rampJob == null) rampJob = Schedule(RampStepMs, RampStep);
+            // a big cut on loud sound "thumps" if it is over in a few steps: give it up to 0.15 s (5 ms per dB)
+            double cutDb = target < current && target > 0.0001 ? 20.0 * Math.Log10(current / target) : (target < current ? 30.0 : 0.0);
+            double dur = Math.Max(RampS, Math.Min(MaxRampS, cutDb * 0.005));
+            Ramps[sid] = new Ramp { Vol = vol, Start = current, Target = target, T0 = Now(), Dur = dur, Written = current };
+            if (rampJob == null) { FineTimer(true); rampJob = Schedule(RampStepMs, RampStep); }
             return current;
         }
 
         public void RampStep()
         {
             rampJob = null;
-            if (!Running) { Ramps.Clear(); return; }
+            if (!Running) { Ramps.Clear(); FineTimer(false); return; }
             double now = Now();
             foreach (var kv in Ramps.ToList())
             {
@@ -1326,6 +1334,7 @@ namespace SoundBalancer
                 if (progress >= 1.0) Ramps.Remove(kv.Key);
             }
             if (Ramps.Count > 0) rampJob = Schedule(RampStepMs, RampStep);
+            else FineTimer(false);
         }
 
         /// <summary>The volume the user set for this session (before our adjustment).</summary>
