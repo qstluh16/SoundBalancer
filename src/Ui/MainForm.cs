@@ -92,7 +92,9 @@ namespace SoundBalancer
         }
 
         // ── layout ──
-        public void Relayout()
+        public void Relayout() { Lay.Pass(RelayoutNow); }
+
+        void RelayoutNow()
         {
             int w = ClientSize.Width, h = ClientSize.Height;
             if (w <= 0 || h <= 0 || header == null) return;
@@ -104,13 +106,19 @@ namespace SoundBalancer
             footer.DoLayout();
             int top = hh + Theme.Px(6);
             int bh = Math.Max(0, h - top - fh), lw = w * 2 / 5;
-            left.SetBounds(0, top, lw, bh);
-            left.Relayout();
+            Place(left, new Rectangle(0, top, lw, bh));
             divider.SetBounds(lw, top + Theme.Px(8), 1, Math.Max(0, bh - Theme.Px(16)));
-            body.SetBounds(lw + 1, top, w - lw - 1, bh);
-            body.Relayout();
+            Place(body, new Rectangle(lw + 1, top, w - lw - 1, bh));
             header.Invalidate(true);
             footer.Invalidate(true);
+        }
+
+        /// <summary>A new size re-lays the column by itself (its OnResize); only an unchanged size needs asking.</summary>
+        static void Place(ScrollHost host, Rectangle r)
+        {
+            bool same = host.Size == r.Size;
+            host.Bounds = r;
+            if (same) host.Relayout();
         }
 
         protected override void OnResize(EventArgs e)
@@ -266,7 +274,9 @@ namespace SoundBalancer
                 controls.Left(new Txt("트레숄드", Theme.F(9), Theme.Muted, Theme.RowBg));
                 var spin = controls.Left(new Spin(app.Threshold, -60, 0, 1, v => { app.Threshold = v; ScheduleSave(); }), Ui.P(5, 0, 3, 0));
                 controls.Left(new Txt(E.LevelUnit() + " 를 넘으면 더킹 시작", Theme.F(9), Theme.Muted, Theme.RowBg));
-                controls.Right(new FlatButton("측정해서 정하기", () => OpenMeasureDialog(app, spin), "ghost", Theme.F(9), 8, 2, Theme.RowBg));
+                // own row: the left column is narrow, and beside the threshold it got cut off
+                item.Add(new HBox(Theme.RowBg), Ui.P(0, 4, 0, 0))
+                    .Left(new FlatButton("측정해서 정하기", () => OpenMeasureDialog(app, spin), "ghost", Theme.F(9), 8, 2, Theme.RowBg));
                 triggerMeters[AppInfo.Fold(app.Name)] = new TriggerRow { Meter = meter, Readout = readout, Cfg = app };
             }
         }

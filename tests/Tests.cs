@@ -511,6 +511,16 @@ namespace SoundBalancer.Tests
                 m.SourceDb = -45; h.Run(2); A.Greater(vol.V, 0.9, "a quiet (not silent) app is let go as before");
                 trig.Level = -60; m.SourceDb = -70; h.Run(2); A.Places(vol.V, 1.0, 3, "back when the duck ends");
             });
+            T("size-proportional attack/release 0 = immediate", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 0; s.ActiveAttackMs = 0; s.ActiveReleaseMs = 0; s.DuckKneeDb = 0; });
+                var trig = h.Discord();
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActiveThreshold = -40; t.ActiveRatio = 20; });
+                var vol = h.AddApp("Game.exe", 42, sourceDb: -20);
+                h.Run(0.5);
+                trig.Level = -20; h.Run(0.15); A.Less(vol.V, 0.15, "down at once");
+                trig.Level = -60; h.Run(0.15); A.Greater(vol.V, 0.95, "back at once");
+            });
             T("size-proportional minimum volume", () =>
             {
                 var h = duck(s => { s.ActiveStyle = "comp"; s.RestoreHoldMs = 500; s.ActiveAttackMs = 1; s.ActiveReleaseMs = 150; s.DuckKneeDb = 0; });

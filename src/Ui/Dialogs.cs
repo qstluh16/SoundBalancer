@@ -38,7 +38,9 @@ namespace SoundBalancer
             Controls.Add(c);
         }
 
-        public void Relayout()
+        public void Relayout() { Lay.Pass(RelayoutNow); }
+
+        void RelayoutNow()
         {
             int w = ClientSize.Width, h = ClientSize.Height;
             if (w <= 0 || h <= 0) return;

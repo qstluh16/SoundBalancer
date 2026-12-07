@@ -105,9 +105,9 @@ namespace SoundBalancer
                               "짧은 소리 무시 시간보다 짧은 소리에는 반응하지 않습니다.");
             Section(activeExtra, "크기 비례 방식");
             NumRow(activeExtra, "소프트 니", "duck_knee_db", 0, 24, 1, "dB");
-            NumRow(activeExtra, "어택 (줄어드는 속도)", "active_attack_ms", 1, 2000, 5, "ms");
-            NumRow(activeExtra, "릴리즈 (돌아오는 속도)", "active_release_ms", 10, 5000, 50, "ms");
-            Hint(activeExtra, "어택·릴리즈는 끝까지 줄어들고 돌아오는 데 걸리는 시간입니다. 그 앱의 최근 0.5초 중 가장 큰 " +
+            NumRow(activeExtra, "어택 (줄어드는 속도)", "active_attack_ms", 0, 2000, 5, "ms");
+            NumRow(activeExtra, "릴리즈 (돌아오는 속도)", "active_release_ms", 0, 5000, 50, "ms");
+            Hint(activeExtra, "어택·릴리즈는 끝까지 줄어들고 돌아오는 데 걸리는 시간입니다(0이면 즉시). 그 앱의 최근 0.5초 중 가장 큰 " +
                               "소리를 기준으로 줄이므로, 잠깐 조용해졌다가 다시 커져도 그 첫소리부터 줄어든 채로 들립니다.");
             Hint(activeExtra, "소프트 니는 트레숄드 앞뒤로 압축이 서서히 걸리는 구간입니다. 예: 트레숄드 −20 dB, 소프트 니 6 dB면 " +
                               "−23 dB부터 살짝 줄기 시작해 −17 dB부터 정해진 비율로 압축됩니다. 0 dB는 트레숄드에서 바로 압축합니다.");
@@ -227,7 +227,9 @@ namespace SoundBalancer
             Relayout();
         }
 
-        public void Relayout()
+        public void Relayout() { Lay.Pass(RelayoutNow); }
+
+        void RelayoutNow()
         {
             int w = ClientSize.Width, h = ClientSize.Height;
             if (w <= 0 || h <= 0 || tabBar == null || pages.Count == 0) return;

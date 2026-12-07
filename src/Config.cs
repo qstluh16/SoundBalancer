@@ -13,7 +13,7 @@ namespace SoundBalancer
     static class AppInfo
     {
         public const string Name = "사운드 밸런서";
-        // Semantic Versioning (MAJOR.MINOR.PATCH), shown as "v1.1.1". For this app the "public API" is what a
+        // Semantic Versioning (MAJOR.MINOR.PATCH), shown as "v1.2.0". For this app the "public API" is what a
         // user already has: saved settings and measurements, the features and options on screen, and what each
         // setting does. Versions only ever go up.
         //   MAJOR — breaks that: saved settings or measurements are lost or must be redone, a feature or option is
@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.1.1";
+        public const string Version = "1.2.0";
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
@@ -298,8 +298,8 @@ namespace SoundBalancer
             if (Has("agc_release")) s.AgcRelease = ClampI(V("agc_release"), AppInfo.MinRelease, AppInfo.MaxRelease, AppInfo.DefaultRelease);
             if (Has("agc_min_volume")) s.AgcMinVolume = ClampI(V("agc_min_volume"), 0, 100, 5);
             if (Has("agc_gate_db")) s.AgcGateDb = ClampD(V("agc_gate_db"), -60, -20, -50.0);
-            if (Has("active_attack_ms")) s.ActiveAttackMs = ClampI(V("active_attack_ms"), 1, 2000, 30);
-            if (Has("active_release_ms")) s.ActiveReleaseMs = ClampI(V("active_release_ms"), 10, 5000, 500);
+            if (Has("active_attack_ms")) s.ActiveAttackMs = ClampI(V("active_attack_ms"), 0, 2000, 30);
+            if (Has("active_release_ms")) s.ActiveReleaseMs = ClampI(V("active_release_ms"), 0, 5000, 500);
             s.StartupEnabled = IntBool(V("startup_enabled"), false);
             s.BackgroundEnabled = IntBool(V("background_enabled"), false);
             s.ActiveEnabled = IntBool(V("active_enabled"), true);

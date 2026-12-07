@@ -54,6 +54,17 @@ namespace SoundBalancer
 
     static class Lay
     {
+        // Boxes measure each child 2-3 times and nesting multiplies that: a resize took ~200 ms. Inside a pass each
+        // box keeps what it measured per width; outside one nothing is kept, so a changed text is never stale.
+        static int depth;
+        public static int Gen;
+        public static bool Caching { get { return depth > 0; } }
+        public static void Pass(Action a)
+        {
+            if (depth++ == 0) Gen++;
+            try { a(); } finally { depth--; }
+        }
+
         public static int NaturalWidth(Control c)
         {
             var m = c as IMeasurable;
@@ -67,7 +78,22 @@ namespace SoundBalancer
         }
 
         /// <summary>Something changed size: re-lay the smallest part that can absorb it.</summary>
-        public static void Request(Control c)
+        // measuring text is a slow GDI call and the same text is asked again and again; the answer depends only on
+        // these inputs, so it can be kept for good (cleared now and then so it cannot grow without end)
+        static readonly Dictionary<Tuple<string, Font, Size, TextFormatFlags>, Size> measured =
+            new Dictionary<Tuple<string, Font, Size, TextFormatFlags>, Size>();
+        public static Size Measure(string text, Font font, Size proposed, TextFormatFlags flags)
+        {
+            var key = Tuple.Create(text ?? "", font, proposed, flags);
+            Size s;
+            if (measured.TryGetValue(key, out s)) return s;
+            if (measured.Count > 4000) measured.Clear();
+            return measured[key] = TextRenderer.MeasureText(text, font, proposed, flags);
+        }
+
+        public static void Request(Control c) { Pass(() => RequestNow(c)); }
+
+        static void RequestNow(Control c)
         {
             var box = c.Parent as Box;
             if (box != null && box.Width > 0 && box.MeasureSize(box.Width).Height == box.Height)
@@ -130,8 +156,22 @@ namespace SoundBalancer
             Controls.Clear();
         }
 
-        public abstract Size MeasureSize(int width);
-        public abstract void DoLayout();
+        int cacheGen = -1;
+        readonly Dictionary<int, Size> cache = new Dictionary<int, Size>();
+
+        public Size MeasureSize(int width)
+        {
+            if (!Lay.Caching) return Measure(width);
+            if (cacheGen != Lay.Gen) { cache.Clear(); cacheGen = Lay.Gen; }
+            Size s;
+            if (!cache.TryGetValue(width, out s)) cache[width] = s = Measure(width);
+            return s;
+        }
+
+        protected abstract Size Measure(int width);
+        // we place the children ourselves: without this WinForms re-ran its own layout on every child moved
+        public void DoLayout() { SuspendLayout(); try { Arrange(); } finally { ResumeLayout(false); } }
+        protected abstract void Arrange();
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -175,7 +215,7 @@ namespace SoundBalancer
             return i.Fill ? inner - m.Horizontal : Math.Min(Lay.NaturalWidth(i.C), inner - m.Horizontal);
         }
 
-        public override Size MeasureSize(int width)
+        protected override Size Measure(int width)
         {
             int inner = width > 0 ? width - Padding.Horizontal : 0;
             int h = Padding.Vertical, w = 0;
@@ -191,7 +231,7 @@ namespace SoundBalancer
             return new Size(width > 0 ? width : w + Padding.Horizontal, h);
         }
 
-        public override void DoLayout()
+        protected override void Arrange()
         {
             int inner = ClientSize.Width - Padding.Horizontal;
             int y = Padding.Top;
@@ -222,7 +262,7 @@ namespace SoundBalancer
             return items.Where(i => !i.Collapsed && i.Side != Side.Fill).Sum(i => Lay.NaturalWidth(i.C) + i.C.Margin.Horizontal);
         }
 
-        public override Size MeasureSize(int width)
+        protected override Size Measure(int width)
         {
             int inner = width > 0 ? width - Padding.Horizontal : 0;
             int fixedW = FixedWidth();
@@ -244,7 +284,7 @@ namespace SoundBalancer
             return new Size(width > 0 ? width : w + Padding.Horizontal, h + Padding.Vertical);
         }
 
-        public override void DoLayout()
+        protected override void Arrange()
         {
             int innerH = ClientSize.Height - Padding.Vertical;
             int x = Padding.Left, xr = ClientSize.Width - Padding.Right;
@@ -360,7 +400,12 @@ namespace SoundBalancer
             Relayout();
         }
 
-        public void Relayout()
+        public void Relayout() { Lay.Pass(RelayoutNow); }
+
+        const int WM_SETREDRAW = 0x000B;
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+
+        void RelayoutNow()
         {
             if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
             int barW = Theme.Px(8);
@@ -376,7 +421,12 @@ namespace SoundBalancer
             }
             offset = Math.Max(0, Math.Min(offset, h - ClientSize.Height));
             Content.SetBounds(0, -offset, w, h);
-            Content.DoLayout();
+            // moving ~100 child windows with drawing on made each one copy and repaint itself at once (most of a
+            // resize step); with it off they just move, and the Invalidate below paints the column once
+            bool hidden = Content.IsHandleCreated;
+            if (hidden) SendMessage(Content.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            try { Content.DoLayout(); }
+            finally { if (hidden) SendMessage(Content.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero); }
             bar.Visible = need;
             if (need)
             {
@@ -437,10 +487,10 @@ namespace SoundBalancer
             string t = string.IsNullOrEmpty(Text) ? " " : Text;
             if (Wrap && width > 0)
             {
-                var sz = TextRenderer.MeasureText(t, Font, new Size(Math.Max(1, width - Padding.Horizontal), int.MaxValue), Flags);
+                var sz = Lay.Measure(t, Font, new Size(Math.Max(1, width - Padding.Horizontal), int.MaxValue), Flags);
                 return new Size(width, sz.Height + Padding.Vertical);
             }
-            var s = TextRenderer.MeasureText(t, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            var s = Lay.Measure(t, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             if (Wrap) s.Width = Math.Min(s.Width, Theme.Px(560));
             return new Size(Math.Max(MinWidth, s.Width + Padding.Horizontal), s.Height + Padding.Vertical);
         }
@@ -519,7 +569,7 @@ namespace SoundBalancer
 
         public Size MeasureSize(int width)
         {
-            var s = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            var s = Lay.Measure(Text, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             return new Size(s.Width + Padding.Horizontal, s.Height + Padding.Vertical);
         }
 
@@ -574,7 +624,7 @@ namespace SoundBalancer
 
         public Size MeasureSize(int width)
         {
-            var s = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            var s = Lay.Measure(Text, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             int gap = string.IsNullOrEmpty(Text) ? 0 : Theme.Px(8);
             return new Size(SwitchW + gap + (string.IsNullOrEmpty(Text) ? 0 : s.Width), Math.Max(box, s.Height) + Theme.Px(4));
         }
@@ -649,7 +699,7 @@ namespace SoundBalancer
 
         public Size MeasureSize(int width)
         {
-            var s = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            var s = Lay.Measure(Text, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             return new Size(Dot + Theme.Px(7) + s.Width, Math.Max(Dot, s.Height) + Theme.Px(4));
         }
 
