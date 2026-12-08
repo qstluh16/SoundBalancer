@@ -475,6 +475,7 @@ namespace SoundBalancer
             targetBox.EndUpdate();
             if (string.IsNullOrEmpty(text) && targetBox.Items.Count > 0) targetBox.SelectedIndex = 0;
             else targetBox.Text = text;
+            if (targetBox.IsHandleCreated) targetBox.Select(targetBox.Text.Length, 0);  // setting Text selects it all
         }
 
         void AddTriggerApp()

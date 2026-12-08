@@ -979,6 +979,9 @@ namespace SoundBalancer
                     box.BeginInvoke(new Action(() => { if (!box.IsDisposed) box.Select(box.Text.Length, 0); }));
                 };
                 box.GotFocus += (s, e) => unselect();
+                // Windows also selects it whenever the box is resized (every layout pass) or first created
+                box.Resize += (s, e) => unselect();
+                box.HandleCreated += (s, e) => unselect();
                 box.SelectedIndexChanged += (s, e) => unselect();
                 box.DropDownClosed += (s, e) => unselect();
             }
