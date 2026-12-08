@@ -5,7 +5,7 @@
 
 ## 다운로드
 
-[Releases](../../releases/latest) 에서 `SoundBalancer-v1.2.1.exe` 를 받아 실행하면 됩니다. 설치가 필요 없습니다.
+[Releases](../../releases/latest) 에서 `SoundBalancer-v1.2.2.exe` 를 받아 실행하면 됩니다. 설치가 필요 없습니다.
 
 - Windows 10 / 11 (64비트). .NET Framework 4.8 은 Windows 에 기본으로 들어 있습니다.
 - 서명되지 않은 프로그램이라 처음 실행할 때 "Windows의 PC 보호" 창이 뜰 수 있습니다.

@@ -39,6 +39,7 @@ namespace SoundBalancer
             }
 
             Application.AddMessageFilter(new WheelFilter());
+            Application.AddMessageFilter(new ClickAwayFilter());
             var form = new MainForm();
             var context = new ApplicationContext();
             form.FormClosed += (s, e) => context.ExitThread();
