@@ -927,6 +927,28 @@ namespace SoundBalancer
         }
     }
 
+    /// <summary>Clicking anywhere that is not a text box ends editing: our panels, labels and buttons never take the
+    /// focus, so the caret used to stay in the last number box until another box was clicked.</summary>
+    class ClickAwayFilter : IMessageFilter
+    {
+        public bool PreFilterMessage(ref Message m)
+        {
+            if (m.Msg != 0x0201 && m.Msg != 0x0204) return false;   // WM_LBUTTONDOWN, WM_RBUTTONDOWN
+            Control c = Control.FromChildHandle(m.HWnd);
+            if (c == null) return false;     // e.g. a combo box's open list (its own window): leave it alone
+            for (Control x = c; x != null; x = x.Parent)
+                if (x is UpDownBase || x is TextBoxBase || x is ComboBox || x is ListBox) return false;
+            var form = c.FindForm();
+            if (form == null) return false;
+            var active = form.ActiveControl;
+            while (active is ContainerControl && ((ContainerControl)active).ActiveControl != null)
+                active = ((ContainerControl)active).ActiveControl;
+            if (active is UpDownBase || active is TextBoxBase || active is ComboBox || (active != null && active.Parent is UpDownBase))
+                form.ActiveControl = null;   // leaving the box also commits the typed number
+            return false;                    // the click itself still goes through
+        }
+    }
+
     static class Ui
     {
         public static object After(int ms, Action action)
