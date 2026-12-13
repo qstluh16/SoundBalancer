@@ -912,6 +912,29 @@ namespace SoundBalancer.Tests
                 trig.Level = -20; d.Run(3);
                 A.Places(dv.V, 0.1, 3, "limiter at −40 for a −20 app: 10 %, not less");
             });
+            T("an app the wiggle found to follow its volume is never flagged later (browser ducked only a little)", () =>
+            {
+                // readings that look impossibly loud (here: a meter that ignores the volume) must not undo the wiggle's answer
+                var h = agc(s => { s.SmoothVolume = true; s.AgcMinVolume = 1; s.LoudnessCap = false;
+                                   s.FaderCheckedApps = new List<string> { "brave.exe" }; });
+                FakeMeter m;
+                h.AddApp("brave.exe", 1, out m, sourceDb: -10);
+                m.PreFader = true;
+                h.Run(30);
+                A.False(h.S.PreFaderApps.Contains("brave.exe"), "still follows its volume");
+                // a setting saved in both lists by an older version is repaired on load
+                const string path = @"Software\SoundBalancerCsTestPrefaderBoth";
+                try
+                {
+                    var s = Config.Load(path);
+                    s.PreFaderApps = new List<string> { "brave.exe", "client-win64-shipping.exe" };
+                    s.FaderCheckedApps = new List<string> { "brave.exe" };
+                    Config.Write(s, path);
+                    var back = Config.Load(path);
+                    A.True(back.PreFaderApps.Count == 1 && back.PreFaderApps[0] == "client-win64-shipping.exe", "brave taken off, the real one kept");
+                }
+                finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(path, false); }
+            });
             T("an app found measured before its volume is still known after a restart", () =>
             {
                 const string path = @"Software\SoundBalancerCsTestPrefader";
