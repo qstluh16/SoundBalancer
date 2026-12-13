@@ -799,7 +799,9 @@ namespace SoundBalancer
             if (now < st.FaderCheckAt) return;
             st.FaderCheckAt = now + 0.5;
             string ncf = AppInfo.Fold(st.Name);
-            if (S.PreFaderApps.Contains(ncf)) return;
+            // the wiggle already proved it follows its volume: this rougher test misread browsers (a new tab starts at
+            // full volume while our record says it is ducked), and then ducked sound was taken for the real level
+            if (S.PreFaderApps.Contains(ncf) || S.FaderCheckedApps.Contains(ncf)) return;
             var segment = st.Trace.Where(p => p.T >= now - 1.0).ToList();
             double lag = LatencyS();
             bool impossible = false;

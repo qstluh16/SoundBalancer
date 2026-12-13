@@ -13,7 +13,7 @@ namespace SoundBalancer
     static class AppInfo
     {
         public const string Name = "사운드 밸런서";
-        // Semantic Versioning (MAJOR.MINOR.PATCH), shown as "v1.2.2". For this app the "public API" is what a
+        // Semantic Versioning (MAJOR.MINOR.PATCH), shown as "v1.2.3". For this app the "public API" is what a
         // user already has: saved settings and measurements, the features and options on screen, and what each
         // setting does. Versions only ever go up.
         //   MAJOR — breaks that: saved settings or measurements are lost or must be redone, a feature or option is
@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.2.2";
+        public const string Version = "1.2.3";
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
@@ -317,6 +317,7 @@ namespace SoundBalancer
                 .Distinct().OrderBy(n => n, StringComparer.Ordinal).ToList();
             s.PreFaderApps = AsList(V("prefader_apps")).Select(Str).Where(n => n.Length > 0).Select(AppInfo.Fold).Distinct().ToList();
             s.FaderCheckedApps = AsList(V("fader_checked_apps")).Select(Str).Where(n => n.Length > 0).Select(AppInfo.Fold).Distinct().ToList();
+            s.PreFaderApps.RemoveAll(s.FaderCheckedApps.Contains);   // in both: wrongly flagged after the wiggle passed (≤ 1.2.2)
 
             var triggers = new List<TriggerCfg>();
             var rawThresholds = new List<object>();
