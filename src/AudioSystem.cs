@@ -416,7 +416,7 @@ namespace SoundBalancer
                 return new SessionEntry { Own = true, Pid = pid, Vol = volume };   // our capture streams live here
             if (pid == 0)   // Windows system sounds: never controlled, only kept level when the master is raised
                 return new SessionEntry { Pid = 0, Name = "Windows 시스템 소리", Ncf = AppInfo.SystemSounds, Persistent = persistent, Vol = volume };
-            string name = Processes.Name(pid);
+            string name = Processes.Name(pid, 0.5);      // a fresh look: Windows reuses process ids, and this name is kept
             if (name == null) return null;
             return new SessionEntry { Pid = pid, Name = name, Ncf = AppInfo.Fold(name), Persistent = persistent, Vol = volume };
         }
@@ -522,8 +522,27 @@ namespace SoundBalancer
             return 0;
         }
 
+        /// <summary>The exe of a running app by its name (for its icon), or null.</summary>
+        public static string PathOf(string name)
+        {
+            if (Clock.Now - snapshotAt > 5.0) Refresh();
+            foreach (var kv in snapshot)
+            {
+                if (!string.Equals(kv.Value.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
+                string path = ExePath(kv.Key);
+                if (path != null) return path;
+            }
+            return null;
+        }
+
         /// <summary>The folder of a process's exe with a trailing separator, or null when Windows won't tell.</summary>
         static string Folder(int pid)
+        {
+            string path = ExePath(pid);
+            return path != null ? System.IO.Path.GetDirectoryName(path).TrimEnd('\\') + "\\" : null;
+        }
+
+        static string ExePath(int pid)
         {
             IntPtr handle = Native.OpenProcess(0x1000, false, pid);    // PROCESS_QUERY_LIMITED_INFORMATION
             if (handle == IntPtr.Zero) return null;
@@ -531,8 +550,7 @@ namespace SoundBalancer
             {
                 var buffer = new StringBuilder(1024);
                 int size = buffer.Capacity;
-                return Native.QueryFullProcessImageNameW(handle, 0, buffer, ref size)
-                    ? System.IO.Path.GetDirectoryName(buffer.ToString()).TrimEnd('\\') + "\\" : null;
+                return Native.QueryFullProcessImageNameW(handle, 0, buffer, ref size) ? buffer.ToString() : null;
             }
             finally { Native.CloseHandle(handle); }
         }
@@ -615,7 +633,7 @@ namespace SoundBalancer
                 Native.GetWindowTextW(hwnd, buffer, length + 1);
                 int pid;
                 Native.GetWindowThreadProcessId(hwnd, out pid);
-                string name = Name(pid);
+                string name = Name(pid, 5.0);
                 if (name != null) found[name + "\0" + pid] = new WindowApp { Name = name, Pid = pid, Title = buffer.ToString() };
                 return true;
             }, IntPtr.Zero);

@@ -63,7 +63,7 @@ namespace SoundBalancer
 
     class CfgEntry
     {
-        public TargetCfg Cfg;
+        public TargetCfg Duck, Norm;      // the row each feature takes its values from (null: feature not allowed)
         public bool Active, Agc;
     }
 
@@ -294,7 +294,7 @@ namespace SoundBalancer
             }
             List<SessionEntry> sessions;
             try { sessions = GetScanner().Scan(); }
-            catch { return 0; }
+            catch { sessions = new List<SessionEntry>(); }     // audio not ready: keep them all for later
             int recovered = 0;
             foreach (var sess in sessions)
             {
@@ -397,7 +397,7 @@ namespace SoundBalancer
 
         List<KeyValuePair<TriggerCfg, int>> DesiredTriggers(double now)
         {
-            var triggers = S.TriggerApps.Where(c => c.Name != AppInfo.MicName).ToList();
+            var triggers = S.TriggerApps.Where(c => c.On && c.Name != AppInfo.MicName).ToList();
             string key = string.Join("\u0001", triggers.Select(c => AppInfo.Fold(c.Name) + "\u0002" + AppInfo.Fold(c.Title)));
             var matched = new HashSet<TriggerCfg>(triggerDesired.Where(d => Processes.PidAlive(d.Value, d.Key.Name)).Select(d => d.Key));
             bool missing = triggers.Any(c => !matched.Contains(c));
@@ -437,7 +437,7 @@ namespace SoundBalancer
                 Captures.Remove(pid);
             }
             var current = new List<TriggerTarget>();
-            var micCfg = S.TriggerApps.FirstOrDefault(c => c.Name == AppInfo.MicName);
+            var micCfg = S.TriggerApps.FirstOrDefault(c => c.On && c.Name == AppInfo.MicName);
             if (micCfg == null)
             {
                 if (MicCapture != null) { MicCapture.Stop(); MicCapture = null; }
@@ -597,16 +597,14 @@ namespace SoundBalancer
         public CfgEntry ConfigFor(string ncf, Dictionary<string, TargetCfg> listed, HashSet<string> excluded, HashSet<string> triggerNames)
         {
             if (AppInfo.SystemProcesses.Contains(ncf) || AppInfo.IsSelfApp(ncf)) return null;
-            TargetCfg cfg;
-            if (!listed.TryGetValue(ncf, out cfg))
-            {
-                if (excluded.Contains(ncf) || triggerNames.Contains(ncf)) return null;
-                cfg = S.DefaultTarget;
-            }
-            bool active = S.ActiveEnabled && cfg.ActiveOn && !triggerNames.Contains(ncf);
-            bool agc = S.AgcEnabled && cfg.AgcOn;
+            TargetCfg row;
+            listed.TryGetValue(ncf, out row);
+            TargetCfg other = excluded.Contains(ncf) || triggerNames.Contains(ncf) ? null : S.DefaultTarget;
+            TargetCfg duck = row != null && row.InDuck ? row : other, norm = row != null && row.InAgc ? row : other;
+            bool active = S.ActiveEnabled && duck != null && duck.ActiveOn && !triggerNames.Contains(ncf);
+            bool agc = S.AgcEnabled && norm != null && norm.AgcOn;
             if (!active && !agc) return null;
-            return new CfgEntry { Cfg = cfg, Active = active, Agc = agc };
+            return new CfgEntry { Duck = duck, Norm = norm, Active = active, Agc = agc };
         }
 
         // ── per-app layers ──
@@ -653,6 +651,8 @@ namespace SoundBalancer
             gateLatched = false;
             gateAboveSince = gateBelowSince = null;
             GateLevel = AppInfo.MeterFloorDb;
+            GateOn = false;
+            if (TriggerReadings.Count > 0) TriggerReadings = new Dictionary<string, double>();   // the window would keep showing the last one
         }
 
         /// <summary>Ducking trigger: on while any trigger app is above its own threshold (short sounds ignored,
@@ -1031,7 +1031,7 @@ namespace SoundBalancer
             foreach (var a in S.TargetApps) listed[AppInfo.Fold(a.Name)] = a;
             var excluded = new HashSet<string>(S.ExcludedProcessNames.Select(AppInfo.Fold));
             var triggerNames = new HashSet<string>(S.TriggerApps.Select(a => AppInfo.Fold(a.Name)));
-            bool activeOn = S.ActiveEnabled && S.TriggerApps.Count > 0;
+            bool activeOn = S.ActiveEnabled && S.TriggerApps.Any(t => t.On);
             bool agcOn = S.AgcEnabled;
 
             bool scanning = now >= NextScan;
@@ -1088,8 +1088,14 @@ namespace SoundBalancer
             double lag = LatencyS();
             var protectedIds = new HashSet<string>(S.ProtectedAudioSessionIds);
             // apps with a session we leave alone: their volume doesn't follow our record, so it proves nothing about them
-            var untouched = new HashSet<string>(SessionCache.Where(x => ProtectedPids.Contains(x.Pid) ||
-                (protectedIds.Contains(x.Ncf + "|" + x.Persistent) && !listed.ContainsKey(x.Ncf))).Select(x => x.Ncf));
+            // a session the user excluded is only adjusted by a feature whose list names the app
+            Func<SessionEntry, bool, bool> leave = (x, duck) =>
+            {
+                TargetCfg row;
+                return protectedIds.Contains(x.Ncf + "|" + x.Persistent) &&
+                       !(listed.TryGetValue(x.Ncf, out row) && (duck ? row.InDuck : row.InAgc));
+            };
+            var untouched = new HashSet<string>(SessionCache.Where(x => ProtectedPids.Contains(x.Pid) || leave(x, true) || leave(x, false)).Select(x => x.Ncf));
             foreach (var kv in names)
             {
                 string ncf = kv.Key;
@@ -1101,7 +1107,6 @@ namespace SoundBalancer
                     if (entry == null) continue;
                     st = State[ncf] = new AppState { Name = kv.Value };
                 }
-                TargetCfg cfg = entry != null ? entry.Cfg : null;
                 bool activeAllowed = entry != null && entry.Active;
                 bool agcAllowed = entry != null && entry.Agc;
 
@@ -1136,14 +1141,14 @@ namespace SoundBalancer
                 bool clean = now - st.DuckedAt > lag + MeterWindowS + SpreadMargin();
 
                 // normalize comes first; size-proportional ducking sees the level after it
-                st.AgcGain = AgcGain(st, cfg, agcAllowed && agcOn, levelIn, steady && clean, dt);
+                st.AgcGain = AgcGain(st, entry != null ? entry.Norm : null, agcAllowed && agcOn, levelIn, steady && clean, dt);
                 double judged = st.SteadyLevel;
                 double levelAfter = judged <= AppInfo.MeterFloorDb ? judged : Math.Min(12.0, judged + st.AgcGain);
 
                 if (activeAllowed && activeOn)
                 {
-                    st.ActiveGr = style == "duck" ? ActiveDuck(st, cfg, latched, now)
-                                                  : ActiveComp(st, cfg, latched, holding, levelAfter, now, dt, aAttack, aRelease);
+                    st.ActiveGr = style == "duck" ? ActiveDuck(st, entry.Duck, latched, now)
+                                                  : ActiveComp(st, entry.Duck, latched, holding, levelAfter, now, dt, aAttack, aRelease);
                 }
                 else
                 {
@@ -1189,7 +1194,8 @@ namespace SoundBalancer
                 State.TryGetValue(ncf, out st);
                 bool triggerFamily = ProtectedPids.Contains(sess.Pid);
                 double gr, boost, activePart;
-                if (st == null || (protectedIds.Contains(ncf + "|" + sess.Persistent) && !listed.ContainsKey(ncf)))
+                bool noDuck = leave(sess, true), noAgc = leave(sess, false);
+                if (st == null || (noDuck && noAgc))
                 {
                     gr = activePart = 0.0;
                     boost = triggerFamily ? TriggerBoost : 0.0;
@@ -1202,9 +1208,9 @@ namespace SoundBalancer
                 }
                 else
                 {
-                    gr = st.Gr;
-                    boost = st.AgcGain + st.ProbeDb;
-                    activePart = st.ActiveGr;
+                    gr = noDuck ? 0.0 : st.Gr;
+                    boost = noAgc ? 0.0 : st.AgcGain + st.ProbeDb;
+                    activePart = noDuck ? 0.0 : st.ActiveGr;
                 }
                 double factor = gr >= AppInfo.MaxGrDb - 0.01 ? 0.0 : Math.Pow(10, (boost - gr + extra) / 20.0);
                 if (triggerFamily)
@@ -1251,31 +1257,19 @@ namespace SoundBalancer
                                         .Select(p => p.Key).ToList())
                 State.Remove(ncf);
             GateOn = activeOn && latched;
-            UpdateStatus(activeOn, triggerLevel, latched, holding);
+            UpdateStatus(activeOn, latched, holding);
         }
 
-        static string Signed(double v) { return (v >= 0 ? "+" : "") + v.ToString("F1", CultureInfo.InvariantCulture); }
-
-        void UpdateStatus(bool activeOn, double triggerLevel, bool latched, bool holding)
+        /// <summary>One plain line for the window; the numbers are on the app rows.</summary>
+        void UpdateStatus(bool activeOn, bool latched, bool holding)
         {
-            var working = State.Values.Where(st => st.Gr >= 0.3).OrderByDescending(st => st.Gr).ToList();
-            var boosted = State.Values.Where(st => Math.Abs(st.AgcGain) >= 0.3).ToList();
             var parts = new List<string>();
             if (activeOn)
-            {
-                if (TriggerTargets.Count == 0) parts.Add("감지 대상 앱 실행 대기 중");
-                else
-                {
-                    string state = holding ? "복귀 대기 중" : (latched ? "더킹 중" : "대기");
-                    parts.Add(string.Format("감지 대상 {0} {1} · {2}", triggerLevel.ToString("F0", CultureInfo.InvariantCulture), LevelUnit(), state));
-                }
-            }
-            if (working.Count > 0)
-                parts.Add("줄이는 중: " + string.Join(", ", working.Take(4).Select(st => st.Name + " −" + st.Gr.ToString("F1", CultureInfo.InvariantCulture) + " dB")));
-            if (boosted.Count > 0)
-                parts.Add("노멀라이즈: " + string.Join(", ", boosted.Take(4).Select(st => st.Name + " " + Signed(st.AgcGain) + " dB")));
-            if (working.Count == 0 && boosted.Count == 0) parts.Add("조절 없음");
-            if (MasterBoost > 0.05) parts.Add("전체 볼륨 +" + MasterBoost.ToString("F1", CultureInfo.InvariantCulture) + " dB");
+                parts.Add(TriggerTargets.Count == 0 ? "소리를 들을 앱이 켜지기를 기다리는 중" : holding ? "말이 끝나서 되돌리기 전에 기다리는 중"
+                          : latched ? "소리가 나서 다른 앱을 줄이는 중" : "소리가 나기를 기다리는 중");
+            int leveled = State.Values.Count(st => Math.Abs(st.AgcGain) >= 0.3);
+            if (S.AgcEnabled) parts.Add(leveled > 0 ? "앱 " + leveled + "개의 크기를 맞추는 중" : "소리가 나는 앱의 크기를 맞춥니다");
+            if (MasterBoost > 0.05) parts.Add("Windows 전체 볼륨 +" + MasterBoost.ToString("F1", CultureInfo.InvariantCulture) + " dB");
             SetStatus(string.Join(" · ", parts));
         }
 

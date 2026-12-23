@@ -1,4 +1,4 @@
-// "측정해서 정하기" and the exclusion manager.
+﻿// "말해 보고 정하기", the app picker and the exclusion manager.
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -21,6 +21,7 @@ namespace SoundBalancer
             Text = title;
             BackColor = Theme.Surface;
             Font = Theme.F(10);
+            Icon = Ui.AppIconAt(SystemInformation.IconSize);
             ShowInTaskbar = false;
             MinimizeBox = false;
             MaximizeBox = false;
@@ -97,7 +98,7 @@ namespace SoundBalancer
                 return () => capture.LevelDb;
             }
             string name = AppInfo.Fold(holder.Name);
-            app.RefreshApps(false);
+            app.RefreshApps();
             var matches = E.Apps.Where(a => AppInfo.Fold(a.Name) == name).ToList();
             if (!string.IsNullOrEmpty(holder.Title))
                 matches = matches.OrderBy(a => string.Equals(a.Title, holder.Title, StringComparison.OrdinalIgnoreCase) ? 0 : 1).ToList();
@@ -113,7 +114,7 @@ namespace SoundBalancer
             return () => E.ReadLevel(t);
         }
 
-        public static void Open(MainForm app, TriggerCfg holder, Spin spin)
+        public static void Open(MainForm app, TriggerCfg holder, Action<double> apply)
         {
             bool isMic = holder.Name == AppInfo.MicName;
             string display = isMic ? "내 마이크" : holder.Name;
@@ -130,19 +131,19 @@ namespace SoundBalancer
                 MessageBox.Show(app, "소리를 측정하지 못했습니다.\n" + error.Message, "측정 실패", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            string unit = app.E.LevelUnit();
+            string unit = holder.Name == AppInfo.MicName ? "dB" : app.E.LevelUnit();
             const double seconds = 6.0;
             string guide = isMic ? "측정하는 동안 평소처럼 말해 보세요. 중간중간 잠깐씩 쉬어 주면 잡음 크기도 함께 잽니다."
                 : "이 앱에서 평소 소리가 나는 동안 측정합니다. 예) 디스코드에서 친구가 말하는 중. " +
                   "말이 없는 순간이 섞여 있어야 잡음 크기도 함께 잴 수 있습니다.";
 
-            using (var win = new BoxDialog("측정해서 정하기"))
+            using (var win = new BoxDialog("말해 보고 정하기"))
             {
                 win.FormBorderStyle = FormBorderStyle.FixedDialog;
                 Ui.CenterOn(win, app, Theme.Px(440), Theme.Px(300));
-                win.Body.Add(new Txt(display + " — 트레숄드 측정", Theme.F(11, true), Theme.Ink, Theme.Surface), default(Padding), false);
+                win.Body.Add(new Txt(display + " — 작동 기준 측정", Theme.F(11, true), Theme.Ink, Theme.Surface), default(Padding), false);
                 win.Body.Add(Ui.Wrap(guide), Ui.P(0, 4, 0, 10));
-                var meter = win.Body.Add(new Meter(Theme.Px(12), Theme.Surface, false));
+                var meter = win.Body.Add(new LevelBar("지금 소리 크기", Theme.Surface, holder.Threshold));
                 var status = win.Body.Add(new Txt("", Theme.F(10), Theme.Ink, Theme.Surface, true), Ui.P(0, 10, 0, 0));
                 var samples = new List<double>();
                 double t0 = 0;
@@ -163,14 +164,14 @@ namespace SoundBalancer
                         double value = Math.Max(noise + 4, noise + 0.35 * (loud - noise));
                         result = Math.Max(-60, Math.Min(0, Math.Round(value, MidpointRounding.ToEven)));
                         status.Set("잡음 약 " + F0(noise) + " " + unit + " · 말소리 약 " + F0(loud) + " " + unit + "\n" +
-                                   "추천 트레숄드: " + F0(result.Value) + " " + unit + "  (지금 " + F0(holder.Threshold) + ")", Theme.Ink);
+                                   "추천 기준: " + F0(result.Value) + " " + unit + "  (지금 " + F0(holder.Threshold) + ")", Theme.Ink);
                     }
                     win.Buttons.Right(new FlatButton("닫기", win.Close, "secondary", null, 16));
                     if (result.HasValue)
                         win.Buttons.Right(new FlatButton("적용", () =>
                         {
-                            spin.SetValue(result.Value);    // the spin box writes it into the settings and saves
-                            app.SetStatus(display + ": 트레숄드를 " + F0(result.Value) + " " + unit + "(으)로 정했습니다.");
+                            apply(result.Value);
+                            app.SetStatus(display + ": 기준을 " + F0(result.Value) + " " + unit + "(으)로 정했습니다.");
                             win.Close();
                         }, "primary", null, 20), Ui.P(0, 0, 8, 0));
                     win.Buttons.Left(new FlatButton("다시 측정", restart, "ghost", null, 12));
@@ -184,7 +185,7 @@ namespace SoundBalancer
                     catch { level = AppInfo.MeterFloorDb; }
                     samples.Add(level);
                     double elapsed = Clock.Now - t0;
-                    meter.SetValues(level, holder.Threshold, 0.0);
+                    meter.Show(level, level);
                     if (elapsed >= seconds) { finish(); return; }
                     status.Set("측정 중… " + F0(seconds - elapsed) + "초 남음   지금 " + F0(level) + " " + unit, Theme.Muted);
                 };
@@ -211,6 +212,26 @@ namespace SoundBalancer
 
     static class ExclusionDialogs
     {
+        /// <summary>"+ 앱 추가": running apps (those with sound first) and a box for a name that is not listed.
+        /// byWindow: one entry per window title (an app can listen to one of its windows).</summary>
+        public static List<KeyValuePair<string, string>> AddApps(MainForm app, string title, string hint, bool byWindow, Func<string, string, bool> taken)
+        {
+            app.RefreshApps();
+            var E = app.E;
+            var items = new List<KeyValuePair<string, string>>();
+            var seen = new HashSet<string>();
+            foreach (var a in E.Apps)
+                if (seen.Add(AppInfo.Fold(a.Name) + (byWindow ? "\n" + a.Title : ""))) items.Add(new KeyValuePair<string, string>(a.Name, a.Title));
+            foreach (var kv in E.AudioSessionNames)      // sound but no window (closed to the tray)
+                if (!AppInfo.SystemProcesses.Contains(kv.Key) && !E.Apps.Any(a => AppInfo.Fold(a.Name) == kv.Key))
+                    items.Add(new KeyValuePair<string, string>(kv.Value, ""));
+            items = items.Where(i => !AppInfo.IsSelfApp(AppInfo.Fold(i.Key)) && !taken(i.Key, byWindow ? i.Value : ""))
+                         .OrderBy(i => E.AudioSessionNames.ContainsKey(AppInfo.Fold(i.Key)) ? 0 : 1).ThenBy(i => AppInfo.Fold(i.Key), StringComparer.Ordinal).ToList();
+            return Pick(app, title, hint, 560, 520, items,
+                        i => (E.AudioSessionNames.ContainsKey(AppInfo.Fold(i.Key)) ? "🔊 " : "      ") + i.Key + (i.Value != "" ? " — " + i.Value : ""),
+                        name => new KeyValuePair<string, string>(name.Contains(".") ? name : name + ".exe", ""));
+        }
+
         class Entry { public string Kind, Key, Label; }
 
         /// <summary>Live audio sessions as "name|persistent id" → label, for session exclusions.</summary>
@@ -263,7 +284,7 @@ namespace SoundBalancer
         public static void OpenManager(MainForm app, Form parent)
         {
             var S = app.S;
-            app.RefreshApps(false);
+            app.RefreshApps();
             var sessionLabels = SessionChoices(app);
             ListBox listing;
             using (var dialog = ListDialog(parent, "음량 조절 제외 관리",
@@ -333,7 +354,7 @@ namespace SoundBalancer
 
         static List<KeyValuePair<string, string>> PickApps(MainForm app, Form parent)
         {
-            app.RefreshApps(false);
+            app.RefreshApps();
             var choices = new Dictionary<string, KeyValuePair<string, string>>();
             foreach (var a in app.E.Apps)
                 if (!choices.ContainsKey(AppInfo.Fold(a.Name))) choices[AppInfo.Fold(a.Name)] = new KeyValuePair<string, string>(a.Name, a.Title);
@@ -361,15 +382,23 @@ namespace SoundBalancer
             return Pick(parent, "특정 오디오 세션 제외 추가", "선택한 오디오 세션의 음량은 낮추지 않습니다.", 900, 560, ordered, c => c.Value);
         }
 
-        static List<T> Pick<T>(Form parent, string title, string hint, int width, int height, List<T> ordered, Func<T, string> label)
+        static List<T> Pick<T>(Form parent, string title, string hint, int width, int height, List<T> ordered, Func<T, string> label, Func<string, T> typed = null)
         {
             var result = new List<T>();
             ListBox listing;
             using (var picker = ListDialog(parent, title, hint, width, height, out listing))
             {
                 foreach (var item in ordered) listing.Items.Add(label(item));
+                TextBox box = null;
+                if (typed != null)
+                {
+                    picker.Buttons.Left(Ui.Label("목록에 없으면"), Ui.P(0, 0, 6, 0));
+                    box = picker.Buttons.Left(new TextBox { Font = Theme.F(10), Width = Theme.Px(170), BorderStyle = BorderStyle.FixedSingle, AccessibleName = "실행 파일 이름" });
+                    picker.Buttons.Left(Ui.Label("예: Spotify.exe", 9, Theme.Faint), Ui.P(6, 0, 0, 0));
+                }
                 picker.Buttons.Right(new FlatButton("추가", () =>
                 {
+                    if (box != null && box.Text.Trim().Length > 0) result.Add(typed(box.Text.Trim()));
                     foreach (int i in listing.SelectedIndices) result.Add(ordered[i]);
                     picker.Close();
                 }, "primary", null, 20));

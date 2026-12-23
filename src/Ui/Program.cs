@@ -15,6 +15,7 @@ namespace SoundBalancer
         static int Main(string[] args)
         {
             bool background = args.Contains("--background"), startup = args.Contains("--startup");
+            Updater.AfterUpdate(args);
             Native.SetDpiAwareness();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -45,7 +46,7 @@ namespace SoundBalancer
             form.FormClosed += (s, e) => context.ExitThread();
             if (background && (form.S.StartupEnabled || form.S.BackgroundEnabled)) form.EnsureTray();
             else form.Show();
-            if (startup) Ui.After(1500, () => form.AutoStartMonitoring());
+            if (startup || args.Contains("--resume")) Ui.After(1500, () => form.AutoStartMonitoring());
             Application.Run(context);
             return 0;
         }

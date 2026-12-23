@@ -184,10 +184,9 @@ namespace SoundBalancer
 
         public void Stop()
         {
+            // no Join: a silent app's thread takes up to 0.1 s to notice, and waiting for each in turn froze the window
             stop = true;
-            var t = thread;
             thread = null;
-            if (t != null && t != Thread.CurrentThread) t.Join(1000);
         }
 
         public bool Alive { get { var t = thread; return t != null && t.IsAlive; } }

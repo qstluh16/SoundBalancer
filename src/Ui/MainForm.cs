@@ -14,7 +14,7 @@ namespace SoundBalancer
     class UiEngine : AudioEngine
     {
         public MainForm Form;
-        public override void SetStatus(string text) { if (Form != null) Form.SetStatus(text); }
+        public override void SetStatus(string text) { if (Form != null) Form.EngineStatus(text); }
         public override void RequestSave() { if (Form != null) Form.ScheduleSave(); }
         protected override object Schedule(int ms, Action action) { return Ui.After(ms, action); }
         protected override void Cancel(object job) { Ui.Cancel(job); }
@@ -29,50 +29,41 @@ namespace SoundBalancer
         }
     }
 
-    class AppChoice
+    /// <summary>Two tabs, one per feature, each with its own app list. The detailed settings are in Details.cs.</summary>
+    partial class MainForm : Form, ILayoutHost
     {
-        public WindowApp App;
-        public override string ToString() { return App.Name + " — " + App.Title + "  (PID " + App.Pid + ")"; }
-    }
-
-    class MainForm : Form, ILayoutHost
-    {
-        class TriggerRow { public Meter Meter; public Txt Readout; public TriggerCfg Cfg; }
-        class TargetRow { public Meter Meter; public Txt Readout; public TargetCfg Cfg; public Txt Agc; }
+        class Row { public AppIcon Icon; public LevelBar Bar; public Txt Readout, Note; public TriggerCfg Trigger; public TargetCfg Target; public string Ncf; }
 
         public readonly UiEngine E = new UiEngine();
         public Settings S { get { return E.S; } }
-        HBox header, chips, footer;
-        ScrollHost body, left;     // right: apps to adjust, left: apps to listen to
-        Panel divider;
+        HBox header, footer;
+        readonly TabButton[] tabs = new TabButton[2];
+        int tab;                    // 0: 말할 때 줄이기, 1: 소리 크기 맞추기
+        ScrollHost body;
         FlatButton toggleButton;
-        Txt stateDot, statusLabel;
-        VBox triggerList, targetList;
-        ComboBox appBox, targetBox;
-        List<TriggerRow> triggerMeters = new List<TriggerRow>();     // the same app can be listed twice
-        Dictionary<string, TargetRow> targetRows = new Dictionary<string, TargetRow>();
-        Txt defaultReadout, defaultAgcLabel;
+        Txt statusLabel;
+        double noticeUntil;
+        readonly List<Row> rows = new List<Row>();
         NotifyIcon tray;
         bool quitting, resumeIfStaying;
         object saveJob, trimJob;
         readonly Timer tickTimer = new Timer { Interval = AudioEngine.TickMs };
         double lastTick;
         int uiTick;
-        public Form SettingsDialog;
         Form manualWindow;
 
         public MainForm()
         {
             AutoScaleMode = AutoScaleMode.None;
             Text = AppInfo.Title;
-            BackColor = Theme.Bg;
+            BackColor = Theme.Surface;
             Font = Theme.F(10);
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            Icon = Ui.AppIconAt(SystemInformation.IconSize);
             var area = Screen.PrimaryScreen.WorkingArea;
-            int w = Math.Min(Theme.Px(1120), area.Width - 40), h = Math.Min(Theme.Px(720), area.Height - 80);
+            int w = Math.Min(Theme.Px(716), area.Width - 40), h = Math.Min(Theme.Px(860), area.Height - 60);
             StartPosition = FormStartPosition.Manual;
             SetBounds(area.Left + (area.Width - w) / 2, area.Top + Math.Max(0, (area.Height - h) / 2 - 20), w, h);
-            MinimumSize = new Size(Math.Min(Theme.Px(820), w), Math.Min(Theme.Px(480), h));   // a small screen with large scaling: never bigger than it
+            MinimumSize = new Size(Math.Min(Theme.Px(580), w), Math.Min(Theme.Px(420), h));   // a small screen with large scaling: never bigger than it
             DoubleBuffered = true;
 
             E.Form = this;
@@ -83,7 +74,6 @@ namespace SoundBalancer
             }
             tickTimer.Tick += (s, e) => CheckAudio();
             BuildShell();
-            RefreshApps(false);
             BuildBody();
             int recovered = E.RecoverInterruptedVolumes();
             if (recovered > 0) SetStatus("이전 실행에서 조절된 음량을 " + recovered + "개 오디오 세션에서 복귀시켰습니다.");
@@ -104,11 +94,10 @@ namespace SoundBalancer
             int fh = footer.MeasureSize(w).Height;
             footer.SetBounds(0, h - fh, w, fh);
             footer.DoLayout();
-            int top = hh + Theme.Px(6);
-            int bh = Math.Max(0, h - top - fh), lw = w * 2 / 5;
-            Place(left, new Rectangle(0, top, lw, bh));
-            divider.SetBounds(lw, top + Theme.Px(8), 1, Math.Max(0, bh - Theme.Px(16)));
-            Place(body, new Rectangle(lw + 1, top, w - lw - 1, bh));
+            int th = Theme.Px(48), top = hh + th;
+            tabs[0].SetBounds(0, hh, w / 2, th);
+            tabs[1].SetBounds(w / 2, hh, w - w / 2, th);
+            Place(body, new Rectangle(0, top, w, Math.Max(0, h - top - fh)));
             header.Invalidate(true);
             footer.Invalidate(true);
         }
@@ -131,290 +120,235 @@ namespace SoundBalancer
         {
             base.OnShown(e);
             Relayout();
+            Updater.Window = () => Visible ? this : null;
+            Updater.Args = () => E.Running ? " --resume" : "";
+            Updater.Quit = QuitApp;
+            Updater.AutoCheck();
         }
 
         void BuildShell()
         {
             SuspendLayout();
-            header = new HBox(Theme.Bg) { Padding = Ui.P(16, 14, 16, 6) };
-            // added first so it keeps its full width; when the window is narrow the chips give way instead
-            header.Right(new FlatButton("⚙  설정", () => OpenSettings(0), "ghost", Theme.F(10), ghostBg: Theme.Bg), top: true);
-            var titles = header.Fill(new VBox(Theme.Bg));
-            titles.Add(new Txt(AppInfo.Name, Theme.F(17, true), Theme.Ink, Theme.Bg), fill: false);
-            chips = titles.Add(new HBox(Theme.Bg), Ui.P(0, 4, 0, 0));
-
-            footer = new HBox(Theme.Surface) { Padding = Ui.P(16, 12, 16, 12), BorderColor = Theme.Border, BorderTopOnly = true };
-            toggleButton = footer.Right(new FlatButton("▶  시작", ToggleMonitoring, "primary", Theme.F(11, true), 26, 9));
-            var statusBox = footer.Fill(new HBox(Theme.Surface), Ui.P(0, 0, 12, 0));
-            stateDot = statusBox.Left(new Txt("●", Theme.F(10), Theme.Faint, Theme.Surface), top: true);
-            statusLabel = statusBox.Fill(new Txt("준비됨", Theme.F(9), Theme.Muted, Theme.Surface, true), Ui.P(6, 0, 0, 0), top: true);
-
-            body = new ScrollHost(Theme.Bg);
-            left = new ScrollHost(Theme.Bg);
-            divider = new Panel { BackColor = Theme.Border };
-            Controls.Add(left);
-            Controls.Add(divider);
+            header = new HBox(Theme.Surface) { Padding = Ui.P(20, 12, 20, 12) };
+            using (var icon = Ui.AppIconAt(new Size(48, 48)))      // through the handle: ToBitmap cannot read the file's PNG frames
+                header.Left(new AppIcon(Icon.FromHandle(icon.Handle).ToBitmap(), 30));
+            header.Left(new Txt(AppInfo.Name, Theme.F(13.5f, true), Theme.Ink, Theme.Surface), Ui.P(12, 0, 0, 0));
+            toggleButton = header.Right(new FlatButton("꺼짐", ToggleMonitoring, "secondary", Theme.F(11.5f, true), 22, 9));
+            string[] names = { "말할 때 줄이기", "소리 크기 맞추기" };
+            for (int i = 0; i < 2; i++)
+            {
+                int index = i;
+                tabs[i] = new TabButton { AccessibleName = names[i], Command = () => { if (tab == index) return; tab = index; BuildBody(); body.ScrollTop(); } };
+                Controls.Add(tabs[i]);
+            }
+            footer = new HBox(Theme.Bg) { Padding = Ui.P(20, 7, 20, 8), BorderColor = Theme.Border, BorderTopOnly = true };
+            statusLabel = footer.Fill(new Txt("", Theme.F(9.5f), Theme.Muted, Theme.Bg, true));
+            body = new ScrollHost(Theme.Surface);
+            body.Content.Padding = Ui.P(8, 14, 8, 20);
             Controls.Add(body);
             Controls.Add(header);
             Controls.Add(footer);
             ResumeLayout(false);
+            UpdateToggleButton();
         }
 
-        void RefreshChips()
+        void ToggleFeature(bool duck)
         {
-            chips.ClearItems();
-            Action<bool, string, Color, Color, Action> sw = (on, title, fg, bg, toggle) =>
-            {
-                var chip = new Txt((on ? "●" : "○") + "  " + title + "  " + (on ? "켜짐" : "꺼짐"), Theme.F(9, true),
-                                   on ? fg : Theme.Faint, on ? bg : Theme.ChipOff)
-                { Padding = Ui.P(10, 3, 10, 3), Radius = Theme.Px(4), Cursor = Cursors.Hand };
-                chip.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left && chip.ClientRectangle.Contains(e.Location)) toggle(); };
-                chips.Left(chip, Ui.P(0, 0, 6, 0));
-            };
-            sw(S.ActiveEnabled, "더킹", Theme.Accent, Theme.AccentSoft, () => ToggleFeature(true));
-            sw(S.AgcEnabled, "노멀라이즈", Theme.Agc, Theme.AgcSoft, () => ToggleFeature(false));
-            chips.Left(new Txt("클릭해서 켜기/끄기", Theme.F(8), Theme.Faint, Theme.Bg));
-        }
-
-        void ToggleFeature(bool ducking)
-        {
-            if (ducking) S.ActiveEnabled = !S.ActiveEnabled;
-            else S.AgcEnabled = !S.AgcEnabled;
+            if (duck) S.ActiveEnabled = !S.ActiveEnabled; else S.AgcEnabled = !S.AgcEnabled;
             SaveSettings();
             BuildBody();
-            if (E.Running)
-            {
-                if (!E.AnyFeatureOn()) Stop();
-                else RestartIfRunning();
-            }
-            bool on = ducking ? S.ActiveEnabled : S.AgcEnabled;
-            if (!E.Running) SetStatus((ducking ? "더킹을 " : "노멀라이즈를 ") + (on ? "켰" : "껐") + "습니다.");
+            if (E.Running && !E.AnyFeatureOn()) Stop();
+            else RestartIfRunning();
         }
 
+        /// <summary>Builds the current tab anew. From a control's own event use Rebuild: this disposes that control.</summary>
         public void BuildBody()
         {
-            left.Content.SuspendLayout();
-            left.Content.ClearItems();
-            body.Content.SuspendLayout();
-            body.Content.ClearItems();
-            triggerMeters = new List<TriggerRow>();
-            targetRows = new Dictionary<string, TargetRow>();
-            defaultReadout = defaultAgcLabel = null;
-            appBox = targetBox = null;
-            RefreshChips();
-            left.Content.Add(new Panel { Height = Theme.Px(4), BackColor = Theme.Bg });
-            body.Content.Add(new Panel { Height = Theme.Px(4), BackColor = Theme.Bg });
-            if (S.ActiveEnabled) BuildTriggerCard();
-            else MakeCard(left, "감지 대상 앱").Add(Ui.Wrap("더킹이 꺼져 있어서 지금은 쓰지 않습니다. 위의 더킹 스위치를 누르면 켜집니다."), Ui.P(0, 4, 0, 0));
-            BuildTargetCard();
-            if (!E.AnyFeatureOn())
+            rows.Clear();
+            bool duck = tab == 0, on = duck ? S.ActiveEnabled : S.AgcEnabled;
+            tabs[0].Text = "말할 때 줄이기" + (S.ActiveEnabled ? "" : " (안 씀)");
+            tabs[1].Text = "소리 크기 맞추기" + (S.AgcEnabled ? "" : " (안 씀)");
+            tabs[0].Selected = duck;
+            tabs[1].Selected = !duck;
+            var page = body.Content;
+            page.SuspendLayout();
+            page.ClearItems();
+            var use = page.Add(new Check(duck ? "말할 때 줄이기 사용" : "소리 크기 맞추기 사용", on, Theme.F(10.5f)), Ui.P(12, 0, 0, 0), false);
+            use.Changed += () => BeginInvoke(new Action(() => ToggleFeature(duck)));
+            if (duck)
             {
-                var card = MakeCard(body, "모든 기능이 꺼져 있습니다");
-                card.Add(Ui.Wrap("위의 더킹 · 노멀라이즈 스위치를 눌러 켜세요. 사용법은 ⚙ 설정 → 일반 → 사용 설명서에 있습니다."), Ui.P(0, 4, 0, 0));
+                Heading("이 앱에서 소리가 나면", AddTriggers);
+                foreach (var t in S.TriggerApps.Where(t => t.Name != AppInfo.MicName)) TriggerRow(t);
+                TriggerRow(S.TriggerApps.FirstOrDefault(t => t.Name == AppInfo.MicName) ??
+                           new TriggerCfg { Name = AppInfo.MicName, Threshold = AppInfo.DefaultMicThreshold, On = false });
+                Heading(S.ActiveStyle == "comp" ? "이 앱의 큰 소리를 줄이기" : "이 앱의 소리를 줄이기", () => AddTargets(true));
             }
-            left.Content.ResumeLayout(false);
-            body.Content.ResumeLayout(false);
-            UpdateIdleMeters();
+            else Heading("앱마다 이 크기에 맞추기", () => AddTargets(false));
+            foreach (var t in Listed(duck)) TargetRow(t, duck);
+            TargetRow(S.DefaultTarget, duck);
+            page.Add(Ui.Wrap(S.MeasureMode == "rms" ? "지금 dB 숫자는 RMS 기준입니다. LUFS로 바꾸려면 자세한 설정에서 고릅니다."
+                                                    : "지금 숫자는 LUFS(귀로 느끼는 크기) 기준입니다. RMS로 바꾸려면 자세한 설정에서 고릅니다.", null, null, 10), Ui.P(12, 12, 12, 0));
+            BuildDetails(duck);
+            page.ResumeLayout(false);
+            UpdateMeters();
             Relayout();
-            left.ScrollTop();
-            body.ScrollTop();
         }
 
-        VBox MakeCard(ScrollHost host, string title, string subtitle = null, string badge = null, Color? badgeFg = null, Color? badgeBg = null)
+        void Rebuild() { BeginInvoke(new Action(BuildBody)); }
+
+        List<TargetCfg> Listed(bool duck) { return S.TargetApps.Where(t => duck ? t.InDuck : t.InAgc).ToList(); }
+
+        void Heading(string title, Action add)
         {
-            var card = host.Content.Add(new VBox(Theme.Surface) { BorderColor = Theme.Border, Padding = Ui.P(16, 14, 16, 14) }, Ui.P(16, 0, 16, 12));
-            var head = card.Add(new HBox(Theme.Surface));
-            head.Left(new Txt(title, Theme.F(11, true), Theme.Ink, Theme.Surface));
-            if (badge != null)
-                head.Left(new Txt(badge, Theme.F(8, true), badgeFg.Value, badgeBg.Value) { Padding = Ui.P(8, 1, 8, 1), Radius = Theme.Px(3) }, Ui.P(8, 0, 0, 0));
-            if (subtitle != null) card.Add(Ui.Wrap(subtitle), Ui.P(0, 2, 0, 10));
-            return card;
+            var h = body.Content.Add(new HBox(Theme.Surface), Ui.P(12, 16, 12, 0));
+            h.Left(new Txt(title, Theme.F(12, true), Theme.Ink, Theme.Surface));
+            h.Right(new FlatButton("+ 앱 추가", add, "ghost", Theme.F(10.5f, true), 10, 6) { AccessibleName = title + ": 앱 추가" });
         }
 
-        void BuildTriggerCard()
-        {
-            var card = MakeCard(left, "감지 대상 앱", "이 앱(예: 디스코드)이나 내 마이크에서 소리가 나면 오른쪽 앱들의 소리를 줄입니다.",
-                                "더킹", Theme.Accent, Theme.AccentSoft);
-            var row = card.Add(new HBox(Theme.Surface));
-            row.Right(new FlatButton("추가", AddTriggerApp, "soft", null, 14, 5), Ui.P(6, 0, 0, 0));
-            row.Right(new FlatButton("↻", () => RefreshApps(), "secondary", Theme.F(11), 10, 3), Ui.P(6, 0, 0, 0));
-            appBox = row.Fill(Ui.Combo(false));
-            FillAppBox();
-            var micRow = card.Add(new HBox(Theme.Surface), Ui.P(0, 6, 0, 0));
-            micRow.Left(new FlatButton("🎤  내 마이크 추가", AddMicTrigger, "secondary", null, 12, 4));
-            card.Add(Ui.Wrap("내가 말할 때도 소리를 줄이려면 추가하세요."), Ui.P(0, 4, 0, 0));
-            triggerList = card.Add(new VBox(Theme.Surface), Ui.P(0, 10, 0, 0));
-            RefreshTriggerList();
-        }
+        /// <summary>"Spotify.exe" is shown as "Spotify".</summary>
+        static string Show(string exe) { return exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? exe.Substring(0, exe.Length - 4) : exe; }
 
-        void RefreshTriggerList()
+        /// <summary>The top line of a row and its bar; the caller adds the line below. on null: no switch.</summary>
+        Row NewRow(string app, string name, string extra, Color bg, bool isDefault, bool? on, bool hideSwitch, Action<bool> switched, Action remove,
+                   double? handle, Action<double> moved, out VBox item, out HBox line)
         {
-            triggerList.ClearItems();
-            triggerMeters = new List<TriggerRow>();
-            var apps = S.TriggerApps;
-            if (apps.Count == 0)
-            {
-                triggerList.Add(Ui.Label("아직 등록된 앱이 없습니다. 위 목록에서 선택한 뒤 [추가]를 누르세요."), Ui.P(0, 4, 0, 4), false);
-                return;
-            }
-            for (int index = 0; index < apps.Count; index++)
-            {
-                var app = apps[index];
-                int i = index;
-                var item = triggerList.Add(new VBox(Theme.RowBg) { BorderColor = Theme.Border, Padding = Ui.P(12, 8, 12, 8) }, Ui.P(0, 0, 0, 6));
-                var top = item.Add(new HBox(Theme.RowBg));
-                bool isMic = app.Name == AppInfo.MicName;
-                top.Left(new Txt(isMic ? "🎤 내 마이크" : app.Name, Theme.F(10, true), Theme.Ink, Theme.RowBg));
-                string subtitle = isMic ? "마이크를 쓰는 앱(통화 중)의 최고점" : (string.IsNullOrEmpty(app.Title) ? "창 제목 무관" : app.Title);
-                top.Left(new Txt("  " + subtitle, Theme.F(8), Theme.Muted, Theme.RowBg));
-                top.Right(new FlatButton("✕", () => RemoveTriggerAppAt(i), "ghost", null, 8, 2, Theme.RowBg));
-                var readout = top.Right(new Txt("대기", Theme.F(9), Theme.Muted, Theme.RowBg), Ui.P(8, 0, 8, 0));
-                var meter = item.Add(new Meter(Theme.Px(8), Theme.RowBg, false), Ui.P(0, 6, 0, 4));
-                var controls = item.Add(new HBox(Theme.RowBg));
-                controls.Left(new Txt("트레숄드", Theme.F(9), Theme.Muted, Theme.RowBg));
-                var spin = controls.Left(new Spin(app.Threshold, -60, 0, 1, v => { app.Threshold = v; ScheduleSave(); }), Ui.P(5, 0, 3, 0));
-                controls.Left(new Txt(E.LevelUnit() + " 를 넘으면 더킹 시작", Theme.F(9), Theme.Muted, Theme.RowBg));
-                // own row: the left column is narrow, and beside the threshold it got cut off
-                item.Add(new HBox(Theme.RowBg), Ui.P(0, 4, 0, 0))
-                    .Left(new FlatButton("측정해서 정하기", () => OpenMeasureDialog(app, spin), "ghost", Theme.F(9), 8, 2, Theme.RowBg));
-                triggerMeters.Add(new TriggerRow { Meter = meter, Readout = readout, Cfg = app });
-            }
-        }
-
-        void BuildTargetCard()
-        {
-            var parts = new List<string>();
-            if (S.ActiveEnabled)
-                parts.Add(S.ActiveStyle == "duck" ? "더킹: 감지 대상 앱이 자기 트레숄드를 넘으면 이 앱을 정한 음량(%)으로 줄입니다."
-                    : "더킹: 감지 대상 앱이 자기 트레숄드를 넘는 동안, 이 앱 소리 중 이 앱의 트레숄드를 넘는 부분을 비율만큼 줄입니다.");
-            if (S.AgcEnabled) parts.Add("노멀라이즈: Windows의 음량 평준화처럼 앱 소리 크기를 계속 들으면서, 목표 음량보다 크면 " +
-                                        "빨리 줄이고 작으면 천천히 키웁니다. 앱마다 따로 맞춥니다.");
-            var card = MakeCard(body, "조절 대상 앱", parts.Count > 0 ? string.Join("\n", parts) : null);
-            var row = card.Add(new HBox(Theme.Surface));
-            row.Right(new FlatButton("추가", AddTargetApp, "soft", null, 14, 5), Ui.P(6, 0, 0, 0));
-            row.Right(new FlatButton("↻", () => RefreshApps(), "secondary", Theme.F(11), 10, 3), Ui.P(6, 0, 0, 0));
-            targetBox = row.Fill(Ui.Combo(true));
-            card.Add(Ui.Wrap("🔊 표시는 지금 소리를 내고 있는 앱입니다. 프로세스 이름(예: Spotify.exe)을 직접 입력해도 됩니다. " +
-                             "미터: 초록/주황 = 레벨, 검은 선 = 트레숄드, 빨강 = 줄어든 양"), Ui.P(0, 6, 0, 0));
-            FillTargetBox();
-            targetList = card.Add(new VBox(Theme.Surface), Ui.P(0, 10, 0, 0));
-            RefreshTargetList();
-        }
-
-        void RefreshTargetList()
-        {
-            targetList.ClearItems();
-            targetRows = new Dictionary<string, TargetRow>();
-            if (S.TargetApps.Count == 0)
-                targetList.Add(Ui.Label("아직 등록된 앱이 없습니다. 예: 게임 −20 dB, 음악 −25 dB"), Ui.P(0, 0, 0, 8), false);
-            for (int i = 0; i < S.TargetApps.Count; i++) TargetRowFor(S.TargetApps[i], i);
-            TargetRowFor(S.DefaultTarget, -1);
-        }
-
-        void TargetRowFor(TargetCfg holder, int index)
-        {
-            bool isDefault = index < 0;
-            Color bg = isDefault ? Theme.Surface : Theme.RowBg;
-            var item = targetList.Add(new VBox(bg) { BorderColor = Theme.Border, Padding = Ui.P(12, 10, 12, 10) }, Ui.P(0, 0, 0, 8));
+            item = body.Content.Add(new VBox(bg) { BorderColor = isDefault ? bg : Theme.Line, BorderBottomOnly = !isDefault, Padding = isDefault ? Ui.P(12, 10, 12, 12) : Ui.P(0, 10, 0, 11) },
+                                    isDefault ? Ui.P(0, 10, 0, 0) : Ui.P(12, 0, 12, 0));
+            var row = new Row();
             var top = item.Add(new HBox(bg));
-            top.Left(new Txt(isDefault ? "목록에 없는 다른 앱 (기본값)" : holder.Name, Theme.F(10, true), Theme.Ink, bg));
-            if (!isDefault) top.Right(new FlatButton("✕", () => RemoveTargetAppAt(index), "ghost", null, 8, 2, bg));
-            var readout = top.Right(new Txt("대기", Theme.F(9), Theme.Muted, bg), Ui.P(8, 0, 8, 0));
-            Meter meter = null;
-            if (!isDefault) meter = item.Add(new Meter(Theme.Px(14), bg), Ui.P(0, 8, 0, 4));
-            if (S.ActiveEnabled) LayerLine(item, bg, holder, false);
-            Txt agcLabel = null;
-            if (S.AgcEnabled) agcLabel = LayerLine(item, bg, holder, true);
-            if (isDefault)
+            row.Icon = top.Left(new AppIcon(app, bg));
+            top.Left(new Txt(name, Theme.F(11.5f, true), Theme.Ink, bg), Ui.P(9, 0, 0, 0));
+            if (remove != null) top.Right(new FlatButton("×", remove, "remove", Theme.F(14), 8, 1, bg) { AccessibleName = name + " 빼기" }, Ui.P(6, 0, 0, 0));
+            if (on.HasValue)
             {
-                item.Add(Ui.Wrap("제외 목록의 앱과 감지 대상 앱에는 기본값이 적용되지 않습니다.", bg), Ui.P(0, 6, 0, 0));
-                defaultReadout = readout;
-                defaultAgcLabel = agcLabel;
+                var sw = top.Right(new Check("", on.Value) { AccessibleName = name + " 사용" }, Ui.P(9, 0, 0, 0));
+                sw.Changed += () => { switched(sw.Checked); SaveSettings(); E.NextScan = 0; Rebuild(); };
+                if (hideSwitch && on.Value) ShowOnHover(item, sw);
             }
-            else targetRows[AppInfo.Fold(holder.Name)] = new TargetRow { Meter = meter, Readout = readout, Cfg = holder, Agc = agcLabel };
-            if (agcLabel != null) ShowAgcStatus(isDefault ? null : AppInfo.Fold(holder.Name), agcLabel);
+            row.Readout = top.Right(new Txt("", Theme.F(10.5f), Theme.Muted, bg), Ui.P(8, 0, 0, 0));
+            if (extra != null) top.Fill(new Txt("  " + extra, Theme.F(9), Theme.Muted, bg));
+            row.Bar = item.Add(new LevelBar(name + " 기준", bg, handle, moved), Ui.P(0, 3, 0, 3));
+            line = item.Add(new HBox(bg));
+            row.Bar.Enabled = line.Enabled = on != false;
+            rows.Add(row);
+            return row;
         }
 
-        Txt LayerLine(VBox parent, Color bg, TargetCfg holder, bool agc)
+        /// <summary>The switch of a registered app only shows while the pointer is over its row (or when it is off).</summary>
+        static void ShowOnHover(Control item, Check sw)
         {
-            var row = parent.Add(new HBox(bg), Ui.P(0, 6, 0, 0));
-            Color color = agc ? Theme.Agc : Theme.Accent, soft = agc ? Theme.AgcSoft : Theme.AccentSoft;
-            row.Left(new Txt(agc ? "노멀라이즈" : "더킹", Theme.F(8, true), color, soft) { MinWidth = Theme.Px(64), Center = true, Padding = Ui.P(0, 1, 0, 1) },
-                     Ui.P(0, 0, 8, 0));
-            var controls = new List<Control>();
-            var chk = row.Left(new Check("사용", agc ? holder.AgcOn : holder.ActiveOn), Ui.P(0, 0, 10, 0));
-            chk.Changed += () =>
+            sw.Unseen = true;
+            var watch = new Timer { Interval = 150 };
+            watch.Tick += (s, e) =>
             {
-                if (agc) holder.AgcOn = chk.Checked; else holder.ActiveOn = chk.Checked;
-                foreach (var c in controls) c.Enabled = chk.Checked;
+                if (!item.IsDisposed && item.Visible && item.RectangleToScreen(item.ClientRectangle).Contains(Cursor.Position)) return;
+                watch.Stop();
+                sw.Unseen = true;
+            };
+            item.Disposed += (s, e) => watch.Dispose();
+            EventHandler enter = (s, e) => { sw.Unseen = false; watch.Start(); };
+            Action<Control> hook = null;
+            hook = c => { c.MouseEnter += enter; c.ControlAdded += (s, e) => hook(e.Control); foreach (Control k in c.Controls) hook(k); };
+            hook(item);
+        }
+
+        void TriggerRow(TriggerCfg t)
+        {
+            bool mic = t.Name == AppInfo.MicName;
+            string unit = mic ? "dB" : null;      // the microphone is read as a peak level, never LUFS
+            bool twice = S.TriggerApps.Count(a => AppInfo.Fold(a.Name) == AppInfo.Fold(t.Name)) > 1;
+            VBox item;
+            HBox line;
+            Txt value = null;
+            Action<bool> micSwitch = on => { t.On = on; if (!S.TriggerApps.Contains(t)) S.TriggerApps.Add(t); };
+            Action drop = () => { S.TriggerApps.Remove(t); SaveSettings(); E.NextScan = 0; Rebuild(); };
+            var row = NewRow(t.Name, mic ? "내 마이크" : Show(t.Name), twice && t.Title != "" ? t.Title : null, Theme.Surface, false, mic ? (bool?)t.On : null, false, micSwitch,
+                             mic ? null : drop, t.Threshold, v => { t.Threshold = v; value.Set(Level(v, unit), Theme.Ink); ScheduleSave(); }, out item, out line);
+            row.Trigger = t;
+            row.Ncf = AppInfo.Fold(t.Name);
+            value = line.Left(new Txt(Level(t.Threshold, unit), Theme.F(11, true), Theme.Ink, Theme.Surface));
+            line.Left(new Txt("보다 커지면 작동", Theme.F(10.5f), Theme.Ink, Theme.Surface));
+            line.Right(new FlatButton("말해 보고 정하기", () => MeasureDialog.Open(this, t, v => row.Bar.Value = v), "ghost", Theme.F(10.5f, true), 8, 3));
+        }
+
+        void TargetRow(TargetCfg t, bool duck)
+        {
+            bool isDefault = t == S.DefaultTarget, comp = S.ActiveStyle == "comp";
+            Color bg = isDefault ? Theme.AccentSoft : Theme.Surface;
+            string name = isDefault ? "그 밖의 모든 앱" : Show(t.Name);
+            VBox item;
+            HBox line;
+            Txt value = null;
+            Action<double> moved = v =>
+            {
+                if (duck) t.ActiveThreshold = v; else t.AgcTarget = v;
+                value.Set(Level(v), Theme.Ink);
                 ScheduleSave();
             };
-            Action<string, double, double, double, double, string, Action<double>> spin = (label, value, lo, hi, step, unit, set) =>
+            Action drop = () => { Config.RemoveTarget(S, t, duck); SaveSettings(); E.NextScan = 0; Rebuild(); };
+            double? handle = !duck ? t.AgcTarget : comp ? t.ActiveThreshold : (double?)null;
+            var row = NewRow(isDefault ? null : t.Name, name, null, bg, isDefault, duck ? t.ActiveOn : t.AgcOn, !isDefault, on => { if (duck) t.ActiveOn = on; else t.AgcOn = on; },
+                             isDefault ? null : drop, handle, handle.HasValue ? moved : null, out item, out line);
+            row.Target = t;
+            row.Ncf = isDefault ? null : AppInfo.Fold(t.Name);
+            Action<string, double> text = (s, gap) => line.Left(new Txt(s, Theme.F(10.5f), Theme.Ink, bg), Ui.P(gap, 0, 0, 0));
+            if (!duck) text("목표", 0);
+            if (handle.HasValue) value = line.Left(new Txt(Level(handle.Value), Theme.F(11, true), Theme.Ink, bg), Ui.P(duck ? 0 : 6, 0, 0, 0));
+            if (duck && comp)
             {
-                row.Left(new Txt(label, Theme.F(9), Theme.Muted, bg));
-                var w = row.Left(new Spin(value, lo, hi, step, v => { set(v); ScheduleSave(); }), Ui.P(5, 0, 3, 0));
-                row.Left(new Txt(unit, Theme.F(9), Theme.Muted, bg), Ui.P(0, 0, 12, 0));
-                controls.Add(w);
-            };
-            string levelUnit = E.LevelUnit();
-            Txt status = null;
-            if (agc)
-            {
-                spin("목표 음량", holder.AgcTarget, -60, 0, 1, levelUnit, v => holder.AgcTarget = v);
-                // the loudness being followed, on its own line so the row never runs out of width
-                var info = parent.Add(new HBox(bg), Ui.P(0, 2, 0, 0));
-                info.Left(new Txt("", Theme.F(9), Theme.Muted, bg) { MinWidth = Theme.Px(64) }, Ui.P(0, 0, 8, 0));
-                status = info.Fill(new Txt("", Theme.F(9), Theme.Muted, bg));
+                text("를 넘는 부분만", 0);
+                line.Left(RatioBox(t, name), Ui.P(8, 0, 0, 0));
             }
-            else if (S.ActiveStyle == "duck")
-                spin("줄일 음량", holder.ActivePercent, 0, 100, 5, "%", v => holder.ActivePercent = (int)v);
-            else
+            else if (duck)
             {
-                spin("트레숄드", holder.ActiveThreshold, -60, 0, 1, levelUnit, v => holder.ActiveThreshold = v);
-                // ratio: 1 … 10, and one step above 10 is ∞ (a limiter)
-                row.Left(new Txt("비율", Theme.F(9), Theme.Muted, bg));
-                Txt ratioUnit = null;
-                Func<double, string> unitText = r => ": 1";   // ∞ already says limiter (the word no longer fit beside the switch)
-                var ratio = row.Left(new RatioSpin(holder.ActiveRatio, v =>
-                {
-                    holder.ActiveRatio = v;
-                    if (ratioUnit != null) ratioUnit.Set(unitText(v), Theme.Muted);
-                    ScheduleSave();
-                }), Ui.P(5, 0, 3, 0));
-                ratioUnit = row.Left(new Txt(unitText(holder.ActiveRatio), Theme.F(9), Theme.Muted, bg), Ui.P(0, 0, 12, 0));
-                controls.Add(ratio);
-                // minimum volume on its own line (the row above is already full)
-                row = parent.Add(new HBox(bg), Ui.P(0, 4, 0, 0));
-                row.Left(new Txt("", Theme.F(9), Theme.Muted, bg) { MinWidth = Theme.Px(64) }, Ui.P(0, 0, 8, 0));
-                spin("최소 음량", holder.ActiveMinPercent, 0, 100, 1, "%", v => holder.ActiveMinPercent = (int)v);
-                row.Left(new Txt("이 아래로는 줄이지 않음 (0% = 제한 없음)", Theme.F(9), Theme.Faint, bg));
+                text("원래 음량의", 0);
+                line.Left(new Spin(t.ActivePercent, 0, 100, 5, v => { t.ActivePercent = (int)v; ScheduleSave(); }) { AccessibleName = name + " 줄일 음량" }, Ui.P(6, 0, 4, 0));
+                text("% 로 줄이기", 0);
             }
-            foreach (var c in controls) c.Enabled = chk.Checked;
-            return status;
+            row.Note = line.Right(new Txt("", Theme.F(10.5f), Theme.Ink, bg), Ui.P(8, 0, 0, 0));
+            if (isDefault) item.Add(Ui.Wrap("기본값입니다. 위에 따로 등록하지 않은 앱은 모두 이 값을 따릅니다.", bg, null, 10), Ui.P(0, 6, 0, 0));
         }
 
-        /// <summary>Normalize's state under an app row: the loudness it is following (ncf null = the default row).</summary>
-        void ShowAgcStatus(string ncf, Txt label)
+        static string RatioName(double r)
         {
-            if (label == null || label.IsDisposed) return;
-            string unit = E.LevelUnit();
-            if (ncf == null)
-            {
-                var listed = new HashSet<string>(S.TargetApps.Select(a => AppInfo.Fold(a.Name)));
-                int following = E.State.Count(p => !listed.Contains(p.Key) && p.Value.AgcLevel.HasValue);
-                label.Set(following > 0 ? "다른 앱 " + following + "개를 각각 맞추는 중" : "소리가 나는 앱마다 따로 맞춥니다", Theme.Muted);
-                return;
-            }
-            AppState st;
-            double? level = E.State.TryGetValue(ncf, out st) ? st.AgcLevel : null;
-            if (level.HasValue) label.Set("지금 소리 크기 " + F0(level.Value) + " " + unit + " (100% 기준)", Theme.Agc);
-            else label.Set("소리가 나면 맞추기 시작합니다", Theme.Muted);
+            string name = r > Dsp.LimiterAbove ? "넘지 않게 " : r == 2 ? "약하게 " : r == 4 ? "보통 " : r == 8 ? "강하게 " : "";
+            return name + (r > Dsp.LimiterAbove ? "∞" : r.ToString("0.##", CultureInfo.InvariantCulture)) + ":1";
         }
+
+        /// <summary>Four named strengths; the last entry opens every half step from 1:1 to 10:1.</summary>
+        ComboBox RatioBox(TargetCfg t, string name)
+        {
+            var box = Ui.Combo(false, Theme.Px(150));
+            box.AccessibleName = name + " 줄이는 세기";
+            var values = new List<double>();
+            bool filling = false;
+            Action<bool> fill = all =>
+            {
+                filling = true;
+                values = new List<double> { 2, 4, 8, Dsp.LimiterRatio };
+                if (all) values.AddRange(Enumerable.Range(2, 19).Select(i => i / 2.0));
+                double now = t.ActiveRatio > Dsp.LimiterAbove ? Dsp.LimiterRatio : t.ActiveRatio;
+                values.Add(now);
+                values = values.Distinct().OrderBy(v => v).ToList();
+                box.Items.Clear();
+                foreach (double v in values) box.Items.Add(RatioName(v));
+                if (!all) box.Items.Add("다른 비율…");
+                box.SelectedIndex = values.IndexOf(now);
+                filling = false;
+            };
+            fill(false);
+            box.SelectedIndexChanged += (s, e) =>
+            {
+                if (filling) return;
+                if (box.SelectedIndex < values.Count) { t.ActiveRatio = values[box.SelectedIndex]; ScheduleSave(); return; }
+                box.BeginInvoke(new Action(() => { if (box.IsDisposed) return; fill(true); box.DroppedDown = true; }));
+            };
+            return box;
+        }
+
+        string Level(double v, string unit = null) { return F0(v).Replace('-', '−') + " " + (unit ?? E.LevelUnit()); }
 
         static string F0(double v) { return Math.Round(v, MidpointRounding.ToEven).ToString("F0", CultureInfo.InvariantCulture); }
-        static string F1(double v) { return v.ToString("F1", CultureInfo.InvariantCulture); }
-        static string Signed(double v) { return (v >= 0 ? "+" : "") + F1(v); }
-
         public void ScheduleSave()
         {
             if (saveJob != null) Ui.Cancel(saveJob);
@@ -433,133 +367,37 @@ namespace SoundBalancer
             catch (Exception e) { SetStatus("설정을 저장하지 못했습니다: " + e.Message); }
         }
 
-        public void RefreshApps(bool updateStatus = true)
-        {
-            E.RefreshAppLists();
-            if (!updateStatus) return;
-            FillAppBox();
-            FillTargetBox();
-            if (!E.Running) SetStatus("앱 목록을 새로 고쳤습니다.");
-        }
+        public void RefreshApps() { E.RefreshAppLists(); }
 
-        void FillAppBox()
+        void AddTriggers()
         {
-            if (appBox == null || appBox.IsDisposed) return;
-            string current = appBox.SelectedItem != null ? appBox.SelectedItem.ToString() : null;
-            var choices = E.Apps.Select(a => new AppChoice { App = a }).OrderBy(c => c.ToString().ToLowerInvariant(), StringComparer.Ordinal).ToList();
-            appBox.BeginUpdate();
-            appBox.Items.Clear();
-            foreach (var c in choices) appBox.Items.Add(c);
-            appBox.EndUpdate();
-            int index = choices.FindIndex(c => c.ToString() == current);
-            if (index >= 0) appBox.SelectedIndex = index;
-            else if (choices.Count > 0) appBox.SelectedIndex = 0;
-        }
-
-        void FillTargetBox()
-        {
-            if (targetBox == null || targetBox.IsDisposed) return;
-            var names = new Dictionary<string, string>();
-            foreach (var a in E.Apps) names[AppInfo.Fold(a.Name)] = a.Name;
-            foreach (var kv in E.AudioSessionNames) names[kv.Key] = kv.Value;
-            var listed = new HashSet<string>(S.TargetApps.Select(a => AppInfo.Fold(a.Name)));
-            var audio = E.AudioSessionNames.Where(kv => !listed.Contains(kv.Key)).Select(kv => kv.Value)
-                         .OrderBy(n => n.ToLowerInvariant(), StringComparer.Ordinal).ToList();
-            var others = names.Where(kv => !listed.Contains(kv.Key) && !E.AudioSessionNames.ContainsKey(kv.Key)).Select(kv => kv.Value)
-                          .OrderBy(n => n.ToLowerInvariant(), StringComparer.Ordinal).ToList();
-            string text = targetBox.Text;
-            targetBox.BeginUpdate();
-            targetBox.Items.Clear();
-            foreach (string n in audio) targetBox.Items.Add("🔊 " + n);
-            foreach (string n in others) targetBox.Items.Add(n);
-            targetBox.EndUpdate();
-            if (string.IsNullOrEmpty(text) && targetBox.Items.Count > 0) targetBox.SelectedIndex = 0;
-            else targetBox.Text = text;
-            if (targetBox.IsHandleCreated) targetBox.Select(targetBox.Text.Length, 0);  // setting Text selects it all
-        }
-
-        void AddTriggerApp()
-        {
-            var choice = appBox != null ? appBox.SelectedItem as AppChoice : null;
-            if (choice == null)
+            var picks = ExclusionDialogs.AddApps(this, "소리를 들을 앱 추가", "이 앱에서 소리가 나면 다른 앱을 줄입니다. 🔊 는 지금 소리를 내는 앱입니다.", true,
+                (n, title) => S.TriggerApps.Any(a => AppInfo.Fold(a.Name) == AppInfo.Fold(n) && AppInfo.Fold(a.Title) == AppInfo.Fold(title)));
+            var added = new List<string>();
+            foreach (var p in picks)
             {
-                MessageBox.Show(this, "목록에서 추가할 앱을 먼저 선택하세요.", "감지 대상 앱", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                if (S.TriggerApps.Any(a => AppInfo.Fold(a.Name) == AppInfo.Fold(p.Key) && AppInfo.Fold(a.Title) == AppInfo.Fold(p.Value))) continue;
+                S.TriggerApps.Add(new TriggerCfg { Name = p.Key, Title = p.Value });
+                added.Add(Show(p.Key));
             }
-            string name = choice.App.Name, title = choice.App.Title;
-            if (S.TriggerApps.Any(a => string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase) &&
-                                       string.Equals(a.Title ?? "", title, StringComparison.OrdinalIgnoreCase)))
-            {
-                SetStatus("이미 등록된 감지 대상 앱입니다.");
-                return;
-            }
-            S.TriggerApps.Add(new TriggerCfg { Name = name, Title = title, Threshold = AppInfo.DefaultTriggerThreshold });
-            RefreshTriggerList();
-            Relayout();
+            Added(added, picks.Count);
+        }
+
+        void AddTargets(bool duck)
+        {
+            var picks = ExclusionDialogs.AddApps(this, duck ? "줄일 앱 추가" : "크기를 맞출 앱 추가", "이 앱만의 값을 따로 정합니다. 🔊 는 지금 소리를 내는 앱입니다.", false,
+                (n, title) => Listed(duck).Any(a => AppInfo.Fold(a.Name) == AppInfo.Fold(n)));
+            Added(picks.Where(p => Config.AddTarget(S, p.Key, duck)).Select(p => Show(p.Key)).ToList(), picks.Count);
+        }
+
+        void Added(List<string> names, int picked)
+        {
+            if (picked == 0) return;
+            if (names.Count == 0) { SetStatus("이미 등록된 앱입니다."); return; }
             SaveSettings();
             E.NextScan = 0;
-            SetStatus("감지 대상 앱 '" + name + "'을(를) 추가했습니다.");
-        }
-
-        void AddMicTrigger()
-        {
-            if (S.TriggerApps.Any(a => a.Name == AppInfo.MicName))
-            {
-                SetStatus("내 마이크는 이미 등록되어 있습니다.");
-                return;
-            }
-            S.TriggerApps.Add(new TriggerCfg { Name = AppInfo.MicName, Title = "", Threshold = AppInfo.DefaultMicThreshold });
-            RefreshTriggerList();
-            Relayout();
-            SaveSettings();
-            E.NextScan = 0;
-            SetStatus("내 마이크를 추가했습니다. 디스코드처럼 마이크를 쓰는 앱이 있을 때(통화 중) 내가 말하면 조절 대상 앱 소리가 줄어듭니다.");
-        }
-
-        void RemoveTriggerAppAt(int index)
-        {
-            if (index < 0 || index >= S.TriggerApps.Count) return;
-            S.TriggerApps.RemoveAt(index);
-            BeginInvoke(new Action(() => { RefreshTriggerList(); Relayout(); }));   // not while the ✕ button is handling its click
-            SaveSettings();
-            E.NextScan = 0;
-        }
-
-        void AddTargetApp()
-        {
-            string name = (targetBox.Text ?? "").Replace("🔊", "").Trim();
-            if (name.Length == 0)
-            {
-                MessageBox.Show(this, "목록에서 앱을 고르거나 프로세스 이름을 입력하세요.", "조절 대상 앱", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-            if (!name.Contains(".")) name += ".exe";
-            if (S.TargetApps.Any(a => string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase)))
-            {
-                SetStatus("이미 등록된 앱입니다.");
-                return;
-            }
-            var t = Config.NewTarget(name, S.DefaultTarget);
-            t.ActiveOn = true;
-            t.AgcOn = true;
-            S.TargetApps.Add(t);
-            targetBox.Text = "";
-            RefreshTargetList();
-            FillTargetBox();
-            UpdateIdleMeters();
-            Relayout();
-            SaveSettings();
-            E.NextScan = 0;
-            SetStatus("'" + name + "'을(를) 추가했습니다. 더킹·노멀라이즈 값을 앱마다 따로 정할 수 있습니다.");
-        }
-
-        void RemoveTargetAppAt(int index)
-        {
-            if (index < 0 || index >= S.TargetApps.Count) return;
-            S.TargetApps.RemoveAt(index);
-            BeginInvoke(new Action(() => { RefreshTargetList(); FillTargetBox(); UpdateIdleMeters(); Relayout(); }));
-            SaveSettings();
-            E.NextScan = 0;
+            BuildBody();
+            SetStatus(string.Join(", ", names) + " 추가했습니다.");
         }
 
         // ── monitoring control ──
@@ -571,16 +409,16 @@ namespace SoundBalancer
 
         void UpdateToggleButton()
         {
-            if (E.Running)
-            {
-                toggleButton.SetKind("danger", "■  중지");
-                stateDot.Set("●", Theme.OkC);
-            }
-            else
-            {
-                toggleButton.SetKind("primary", "▶  시작");
-                stateDot.Set("●", Theme.Faint);
-            }
+            toggleButton.SetKind(E.Running ? "primary" : "secondary", E.Running ? "켜짐" : "꺼짐");
+            toggleButton.AccessibleName = E.Running ? "켜짐, 누르면 끔" : "꺼짐, 누르면 켬";
+        }
+
+        /// <summary>Why the settings do not allow starting, or null.</summary>
+        string Missing()
+        {
+            if (!E.AnyFeatureOn()) return "두 기능이 모두 꺼져 있습니다. 탭 맨 위의 '사용' 스위치를 켜세요.";
+            if (!S.AgcEnabled && !S.TriggerApps.Any(t => t.On)) return "소리를 들을 앱이 없습니다. '이 앱에서 소리가 나면'에 디스코드 같은 앱을 추가하거나 내 마이크를 켜세요.";
+            return null;
         }
 
         public bool Start(bool silent = false)
@@ -592,12 +430,7 @@ namespace SoundBalancer
                 return false;
             };
             if (!Processes.IsSupported()) return fail("지원되지 않는 Windows", "Windows 10 2004 이상이 필요합니다.");
-            if (!E.AnyFeatureOn()) return fail("기능이 꺼져 있음", "위의 더킹 · 노멀라이즈 스위치를 눌러 켜세요.");
-            if (S.ActiveEnabled && !S.AgcEnabled)
-            {
-                if (S.TriggerApps.Count == 0 && appBox != null && appBox.SelectedItem != null) AddTriggerApp();
-                if (S.TriggerApps.Count == 0) return fail("감지 대상 앱", "더킹을 쓰려면 감지 대상 앱(예: 디스코드)을 먼저 추가하세요.");
-            }
+            if (Missing() != null) return fail(AppInfo.Name, Missing());
             try
             {
                 E.GetScanner();
@@ -610,7 +443,6 @@ namespace SoundBalancer
                 S.ActiveEnabled, S.ActiveStyle, S.AgcEnabled, S.AgcRelease, S.MeasureMode, S.LatencyMs,
                 string.Join(", ", S.TriggerApps.Select(t => t.Name)), string.Join(", ", S.TargetApps.Select(t => t.Name))));
             UpdateToggleButton();
-            SetStatus("감시를 시작했습니다.");
             tickTimer.Start();
             CheckAudio();
             return true;
@@ -633,17 +465,13 @@ namespace SoundBalancer
                 if (attempt > 0) E.WriteDiagnostic("AUTOSTART", "started on attempt " + (attempt + 1));
                 return;
             }
-            if (!E.AnyFeatureOn())
-            {
-                SetStatus("자동 감시 대기 중: 기능 스위치가 모두 꺼져 있습니다.");
-                return;
-            }
+            if (Missing() != null) { SetStatus(Missing()); return; }     // waiting would not change this
             if (attempt < 36)
             {
-                SetStatus("자동 감시 준비 중… (오디오 장치를 기다리는 중)");
+                SetStatus("소리 장치를 기다리는 중…");
                 Ui.After(5000, () => AutoStartMonitoring(attempt + 1));
             }
-            else SetStatus("자동 감시 대기 중: 설정을 확인하세요.");
+            else SetStatus("켜지 못했습니다. 위의 [꺼짐]을 눌러 다시 켜 보세요.");
         }
 
         public void Stop(bool status = true)
@@ -651,15 +479,15 @@ namespace SoundBalancer
             tickTimer.Stop();
             E.End();
             UpdateToggleButton();
-            UpdateIdleMeters();
-            if (status) SetStatus("중지됨. 음량을 원래대로 되돌렸습니다.");
+            UpdateMeters();
+            if (status) SetStatus("껐습니다. 모든 앱의 음량을 원래대로 되돌렸습니다.");
         }
 
         public void RestartIfRunning()
         {
             if (!E.Running) return;
             Stop(false);
-            if (!Start(true)) SetStatus("설정이 바뀌어 감시를 중지했습니다. 조건을 확인한 뒤 다시 시작하세요.");
+            if (!Start(true)) SetStatus(Missing() ?? "다시 켜지 못했습니다. 위의 [꺼짐]을 눌러 보세요.");
         }
 
         void CheckAudio()
@@ -677,130 +505,94 @@ namespace SoundBalancer
                 SetStatus("음량 조절 오류: " + error.Message);
             }
             uiTick++;
-            if (uiTick % 2 == 0 && WindowVisible()) UpdateLiveMeters();   // nobody sees the meters while hidden in the tray
+            if (uiTick % 2 == 0 && WindowVisible()) UpdateMeters();   // nobody sees the meters while hidden in the tray
         }
 
         // ── meters ──
         public bool WindowVisible() { return Visible && WindowState != FormWindowState.Minimized; }
 
+        /// <summary>A message for the user. It stays a few seconds: the engine reports 20 times a second.</summary>
         public void SetStatus(string text)
         {
-            // the engine reports every tick; only touch the label when someone can see it
-            if (E.Running && !WindowVisible()) return;
-            if (statusLabel != null) statusLabel.Set(text, Theme.Muted);
+            noticeUntil = Clock.Now + 5;
+            statusLabel.Set(text, Theme.Ink);
         }
 
-        void UpdateLiveMeters()
+        public void EngineStatus(string text)
         {
-            var levels = E.TriggerReadings;     // what the gate read this tick (no second read)
-            foreach (var row in triggerMeters)
-            {
-                string ncf = AppInfo.Fold(row.Cfg.Name);
-                if (row.Meter.IsDisposed) continue;
-                double level;
-                bool has = levels.TryGetValue(ncf, out level);
-                if (!has) level = AppInfo.MeterFloorDb;
-                row.Meter.SetValues(level, row.Cfg.Threshold, 0.0);
-                if (ncf == AppInfo.MicName && (E.MicCapture == null || !E.MicCapture.Active)) row.Readout.Set("마이크 쓰는 앱 없음", Theme.Muted);
-                else if (!has) row.Readout.Set("실행 대기", Theme.Muted);
-                else if (level > row.Cfg.Threshold) row.Readout.Set(F0(level) + " dB · 감지됨", Theme.Warn);
-                else row.Readout.Set(F0(level) + " dB", level > AppInfo.MeterFloorDb + 0.5 ? Theme.OkC : Theme.Muted);
-            }
-            bool refreshAgc = uiTick % 20 == 0;     // measurement text: twice a second is plenty
-            foreach (var kv in targetRows)
-            {
-                var row = kv.Value;
-                if (row.Meter == null || row.Meter.IsDisposed) continue;
-                AppState st;
-                E.State.TryGetValue(kv.Key, out st);
-                row.Meter.SetValues(st != null ? st.Input : AppInfo.MeterFloorDb, TargetThreshold(row.Cfg), st != null ? st.Gr : 0.0);
-                Color fg;
-                string text = Readout(st, row.Cfg, out fg);
-                row.Readout.Set(text, fg);
-                if (refreshAgc && row.Agc != null) ShowAgcStatus(kv.Key, row.Agc);
-            }
-            if (refreshAgc && defaultAgcLabel != null) ShowAgcStatus(null, defaultAgcLabel);
-            if (defaultReadout != null && !defaultReadout.IsDisposed)
-            {
-                var listed = new HashSet<string>(S.TargetApps.Select(a => AppInfo.Fold(a.Name)));
-                var others = E.State.Where(p => !listed.Contains(p.Key) && p.Value.Gr >= 0.3).Select(p => p.Value.Gr).ToList();
-                int boosted = E.State.Count(p => !listed.Contains(p.Key) && Math.Abs(p.Value.AgcGain) >= 0.3);
-                var top = E.State.Where(p => !listed.Contains(p.Key) && p.Value.Gr >= 0.3).OrderByDescending(p => p.Value.Gr)
-                               .Select(p => p.Value).FirstOrDefault();
-                if (top != null && S.ActiveStyle == "comp" && S.DefaultTarget.ActiveOn && E.GateOn)
-                    // the app reduced most, with what was heard and how far over the threshold it was
-                    defaultReadout.Set(top.Name + " 감지 " + F0(top.CompLevel) + " " + E.LevelUnit() + " · 초과 " + Signed(top.CompOver) +
-                                       " · 압축 −" + F1(top.ActiveGr) + " dB" + (others.Count > 1 ? " 외 " + (others.Count - 1) + "개" : ""), Theme.Danger);
-                else if (boosted > 0 && others.Count == 0) defaultReadout.Set(boosted + "개 앱 노멀라이즈 중", Theme.Agc);
-                else if (others.Count > 0) defaultReadout.Set(others.Count + "개 앱 조절 중 · 최대 −" + F1(others.Max()) + " dB", Theme.Danger);
-                else defaultReadout.Set("조절 없음", Theme.Muted);
-            }
+            if (Clock.Now >= noticeUntil && WindowVisible()) statusLabel.Set(text, Theme.Muted);
         }
 
-        string Readout(AppState st, TargetCfg cfg, out Color fg)
+        const double Quiet = AppInfo.MeterFloorDb + 0.5;
+
+        void UpdateMeters()
         {
-            string unit = E.LevelUnit();
-            double agc = st != null ? st.AgcGain : 0.0;
-            // size-proportional ducking at work: what was heard, how far over the threshold, how much came off
-            if (st != null && S.ActiveEnabled && S.ActiveStyle == "comp" && cfg.ActiveOn && E.GateOn)
+            HashSet<string> own = null;      // apps the default row does not speak for
+            foreach (var row in rows)
             {
-                string text;
-                if (st.CompLevel <= AppInfo.MeterFloorDb + 0.5) { text = "감지 소리 없음"; fg = Theme.Muted; }
-                else if (st.CompOver <= 0 && st.ActiveGr < 0.1)
+                if (uiTick % 40 == 0) row.Icon.Look();
+                if (row.Trigger != null) ShowTrigger(row);
+                else if (row.Ncf != null)
                 {
-                    text = "감지 " + F0(st.CompLevel) + " " + unit + " · 트레숄드 아래 (" + F1(st.CompOver) + ")";
-                    fg = Theme.Muted;
+                    AppState st;
+                    E.State.TryGetValue(row.Ncf, out st);
+                    if (tab == 0) ShowDuck(row, st, ""); else ShowNorm(row, st);
                 }
                 else
                 {
-                    text = "감지 " + F0(st.CompLevel) + " " + unit + " · 초과 " + Signed(st.CompOver) + " · 압축 −" + F1(st.ActiveGr) + " dB";
-                    fg = Theme.Danger;
+                    own = own ?? new HashSet<string>(Listed(tab == 0).Select(t => t.Name).Concat(S.ExcludedProcessNames).Concat(S.TriggerApps.Select(t => t.Name)).Select(AppInfo.Fold));
+                    var others = E.State.Where(p => !own.Contains(p.Key) && p.Value.Input > Quiet).Select(p => p.Value).OrderByDescending(s => s.Input).ToList();
+                    if (tab == 0) ShowDuck(row, others.FirstOrDefault(), others.Count > 0 ? Show(others[0].Name) + " " : "");
+                    else ShowNormDefault(row, others);
                 }
-                if (Math.Abs(agc) >= 0.1) text += " · 노멀라이즈 " + Signed(agc);
-                return text;
             }
-            if (st == null || (st.Gr < 0.1 && Math.Abs(agc) < 0.1))
-            {
-                if (st != null && st.Input > AppInfo.MeterFloorDb + 0.5) { fg = Theme.OkC; return F0(st.Input) + " " + unit; }
-                fg = Theme.Muted;
-                return "조절 없음";
-            }
-            var bits = new List<string>();
-            if (Math.Abs(agc) >= 0.1) bits.Add("노멀라이즈 " + Signed(agc));
-            if (st.ActiveGr >= 0.1) bits.Add("더킹 −" + F1(st.ActiveGr));
-            double total = agc - st.Gr;
-            fg = total < 0 ? Theme.Danger : Theme.Agc;
-            return string.Join(" · ", bits) + "  (총 " + Signed(total) + " dB)";
         }
 
-        /// <summary>Threshold line on a target row's meter (all are measured against the app's own level).</summary>
-        double? TargetThreshold(TargetCfg cfg)
+        static void Put(Row row, double heard, double left, string text, bool active, string note = "")
         {
-            if (S.ActiveEnabled && cfg.ActiveOn && S.ActiveStyle == "comp") return cfg.ActiveThreshold;
-            if (S.AgcEnabled && cfg.AgcOn) return cfg.AgcTarget;
-            return null;
+            row.Bar.Show(heard, left);
+            row.Readout.Set(text, active ? Theme.Accent : Theme.Muted);
+            if (row.Note != null) row.Note.Set(note, Theme.Ink);
         }
 
-        public void UpdateIdleMeters()
+        void ShowTrigger(Row row)
         {
-            foreach (var row in triggerMeters)
-            {
-                if (row.Meter.IsDisposed) continue;
-                row.Meter.SetValues(AppInfo.MeterFloorDb, row.Cfg.Threshold, 0.0);
-                row.Readout.Set("대기", Theme.Muted);
-            }
-            foreach (var kv in targetRows)
-            {
-                var row = kv.Value;
-                if (row.Meter != null && !row.Meter.IsDisposed)
-                {
-                    row.Meter.SetValues(AppInfo.MeterFloorDb, TargetThreshold(row.Cfg), 0.0);
-                    row.Readout.Set("대기", Theme.Muted);
-                }
-                ShowAgcStatus(kv.Key, row.Agc);
-            }
-            if (defaultReadout != null && !defaultReadout.IsDisposed) defaultReadout.Set("대기", Theme.Muted);
-            if (defaultAgcLabel != null) ShowAgcStatus(null, defaultAgcLabel);
+            double level;
+            bool has = E.TriggerReadings.TryGetValue(row.Ncf, out level), mic = row.Ncf == AppInfo.MicName;
+            if (!has) level = AppInfo.MeterFloorDb;
+            bool over = has && level > row.Trigger.Threshold;
+            Put(row, level, level, !row.Trigger.On ? "안 씀" : !E.Running || !S.ActiveEnabled ? "대기 중" : mic && (E.MicCapture == null || !E.MicCapture.Active) ? "마이크를 쓰는 앱 없음"
+                : !has ? "앱이 켜지기를 기다리는 중" : level <= Quiet ? "지금 조용함" : "지금 " + Level(level, mic ? "dB" : null) + (over ? " · 작동 중" : ""), over);
+        }
+
+        void ShowDuck(Row row, AppState st, string who)
+        {
+            bool live = E.Running && S.ActiveEnabled && row.Target.ActiveOn && st != null && st.Input > Quiet;
+            double heard = live ? Math.Min(0, st.Input + st.AgcGain) : AppInfo.MeterFloorDb, gr = live ? st.Gr : 0;
+            double left = Math.Max(AppInfo.MeterFloorDb, heard - gr);
+            if (!row.Target.ActiveOn) Put(row, heard, left, "줄이지 않음", false);
+            else if (!live) Put(row, heard, left, E.Running && S.ActiveEnabled ? "지금 조용함" : "대기 중", false);
+            else if (gr >= 0.5) Put(row, heard, left, who + Level(heard) + " → " + (gr >= AppInfo.MaxGrDb - 0.1 ? "무음" : Level(left)), true, gr >= AppInfo.MaxGrDb - 0.1 ? "" : F0(gr) + " dB 줄임");
+            else Put(row, heard, left, (who == "" ? "지금 " : who) + Level(heard), false, E.GateOn ? S.ActiveStyle == "comp" ? "기준보다 작아서 그대로" : "" : "줄이지 않는 중");
+        }
+
+        void ShowNorm(Row row, AppState st)
+        {
+            bool on = E.Running && S.AgcEnabled, live = on && row.Target.AgcOn && st != null && st.Input > Quiet;
+            double heard = live ? Math.Min(0, st.Input) : AppInfo.MeterFloorDb, gain = live ? st.AgcGain : 0;
+            double left = Math.Max(AppInfo.MeterFloorDb, Math.Min(0, heard + gain));
+            bool moved = Math.Abs(gain) >= 0.5;
+            Put(row, heard, left, !row.Target.AgcOn ? "맞추지 않음" : !live ? on ? "지금 조용함" : "대기 중" : moved ? Level(heard) + " → " + Level(left) : "지금 " + Level(heard), moved,
+                !live ? "" : moved ? F0(Math.Abs(gain)) + " dB " + (gain < 0 ? "줄임" : "키움") : "그대로");
+        }
+
+        void ShowNormDefault(Row row, List<AppState> others)
+        {
+            bool on = E.Running && S.AgcEnabled && row.Target.AgcOn;
+            var st = on ? others.FirstOrDefault() : null;
+            double heard = st != null ? Math.Min(0, st.Input) : AppInfo.MeterFloorDb, left = st != null ? Math.Max(AppInfo.MeterFloorDb, Math.Min(0, heard + st.AgcGain)) : heard;
+            Put(row, heard, left, !row.Target.AgcOn ? "맞추지 않음" : !on ? "대기 중" : st == null ? "지금 조용함"
+                : Show(st.Name) + (others.Count > 1 ? " 등 " + others.Count + "개를" : "") + " 맞추는 중", st != null, "앱마다 따로 맞춥니다");
         }
 
         public void ExportDiagnosticLog(IWin32Window owner)
@@ -831,12 +623,12 @@ namespace SoundBalancer
         static string StartupExecutable()
         {
             string exe = Application.ExecutablePath;
-            string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-            string home = Path.Combine(string.IsNullOrEmpty(local) ? Path.GetDirectoryName(exe) : local, "SoundBalancer");
+            string home = Updater.Home;
             string stable = Path.Combine(home, AppInfo.Name + ".exe");
             try
             {
                 if (string.Equals(Path.GetFullPath(exe), Path.GetFullPath(stable), StringComparison.OrdinalIgnoreCase)) return exe;
+                Updater.SaveSource(exe);
                 Directory.CreateDirectory(home);
                 var source = new FileInfo(exe);
                 if (File.Exists(stable))
@@ -847,8 +639,8 @@ namespace SoundBalancer
                 string temporary = Path.ChangeExtension(stable, ".tmp");
                 File.Copy(exe, temporary, true);
                 File.SetLastWriteTimeUtc(temporary, source.LastWriteTimeUtc);
-                if (File.Exists(stable)) File.Delete(stable);
-                File.Move(temporary, stable);
+                if (File.Exists(stable)) File.Replace(temporary, stable, null);     // never a moment without a copy to start at login
+                else File.Move(temporary, stable);
                 return stable;
             }
             catch { return exe; }   // the copy is running or the folder is not writable: register this exe directly
@@ -867,22 +659,6 @@ namespace SoundBalancer
         }
 
         // ── dialogs ──
-        public void OpenSettings(int tab)
-        {
-            if (SettingsDialog != null && !SettingsDialog.IsDisposed) { SettingsDialog.Activate(); return; }
-            using (var dialog = new SettingsForm(this, tab))
-            {
-                SettingsDialog = dialog;
-                dialog.ShowDialog(this);
-                SettingsDialog = null;
-            }
-        }
-
-        void OpenMeasureDialog(TriggerCfg holder, Spin spin)
-        {
-            MeasureDialog.Open(this, holder, spin);
-        }
-
         public void OpenManual(Form owner)
         {
             if (manualWindow != null && !manualWindow.IsDisposed) { manualWindow.Activate(); return; }
@@ -903,7 +679,7 @@ namespace SoundBalancer
             var open = new ToolStripMenuItem("창 열기", null, (s, e) => ShowWindow()) { Font = new Font(menu.Font, FontStyle.Bold) };
             menu.Items.Add(open);
             menu.Items.Add(new ToolStripMenuItem("완전히 종료", null, (s, e) => BeginInvoke(new Action(QuitApp))));
-            tray = new NotifyIcon { Icon = Icon ?? SystemIcons.Application, Text = AppInfo.Name, ContextMenuStrip = menu, Visible = true };
+            tray = new NotifyIcon { Icon = Ui.AppIconAt(SystemInformation.SmallIconSize), Text = AppInfo.Name, ContextMenuStrip = menu, Visible = true };
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
         }
 
@@ -922,7 +698,7 @@ namespace SoundBalancer
             Activate();
             BringToFront();
             Relayout();
-            UpdateIdleMeters();
+            UpdateMeters();
         }
 
         protected override void WndProc(ref Message m)

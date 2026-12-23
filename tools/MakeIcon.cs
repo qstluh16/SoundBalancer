@@ -1,5 +1,5 @@
-﻿// Generates app_icon.ico (PNG-compressed, 16/24/32/48/64/256 px) and an optional 256 px preview.
-// Design: iOS-style tile (corner radius 22.37 % of the side, blue gradient) with a white speaker and a down arrow.
+﻿// Generates app_icon.ico (PNG-compressed, 16/20/24/32/40/48/64/256 px) and an optional 256 px preview.
+// Design: green tile with a white speaker and a volume slider; up to 24 px the sound wave is left out and all is bolder.
 // Copied from hangul_auto/tools/MakeIcon.cs (same ICO writer); only Draw() differs.
 // Build: csc /r:System.Drawing.dll MakeIcon.cs, then MakeIcon.exe ../app_icon.ico icon_preview.png
 using System;
@@ -23,29 +23,51 @@ static class MakeIcon
         return p;
     }
 
+    static GraphicsPath Speaker()
+    {
+        var p = new GraphicsPath();
+        p.AddArc(-4, 17, 8, 8, 180, 90);
+        p.AddLines(new[] { new PointF(14, 17), new PointF(34, 0), new PointF(34, 60), new PointF(14, 43) });
+        p.AddArc(-4, 35, 8, 8, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    static void Line(Graphics g, string color, float width, float x1, float x2, float y)
+    {
+        using (var pen = new Pen(ColorTranslator.FromHtml(color), width) { StartCap = LineCap.Round, EndCap = LineCap.Round }) g.DrawLine(pen, x1, y, x2, y);
+    }
+
     static Bitmap Draw(int size)
     {
         var bmp = new Bitmap(size, size);
+        bool small = size <= 24;
         using (var g = Graphics.FromImage(bmp))
+        using (var green = new SolidBrush(ColorTranslator.FromHtml("#12924f")))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            float f = size;
-            using (var tile = RoundRect(0, 0, f - 0.5f, f - 0.5f, f * 0.2237f))
-            using (var bg = new LinearGradientBrush(new RectangleF(0, 0, f, f), Color.FromArgb(90, 200, 250), Color.FromArgb(0, 102, 255), 90f))
-                g.FillPath(bg, tile);
-            // a speaker and a down arrow: "turns the sound down"; small sizes get a bolder arrow so it stays readable
-            bool small = size <= 32;
-            using (var speaker = new GraphicsPath())
+            g.ScaleTransform(size / 100f, size / 100f);      // drawn on a 100 x 100 grid
+            using (var tile = small ? RoundRect(0, 0, 100, 100, 22) : RoundRect(3, 3, 94, 94, 22)) g.FillPath(green, tile);
+            var state = g.Save();
+            g.TranslateTransform(small ? 35 : 31, small ? 8 : 13);
+            g.ScaleTransform(small ? 0.92f : 0.74f, small ? 0.92f : 0.74f);
+            using (var speaker = Speaker()) g.FillPath(Brushes.White, speaker);
+            if (!small)
+                using (var pen = new Pen(Color.White, 9) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    g.DrawBezier(pen, 45, 17, 52.33f, 25.67f, 52.33f, 34.33f, 45, 43);
+            g.Restore(state);
+            if (small)
             {
-                speaker.AddPolygon(new[] {
-                    new PointF(f * 0.14f, f * 0.39f), new PointF(f * 0.27f, f * 0.39f), new PointF(f * 0.47f, f * 0.22f),
-                    new PointF(f * 0.47f, f * 0.78f), new PointF(f * 0.27f, f * 0.61f), new PointF(f * 0.14f, f * 0.61f) });
-                g.FillPath(Brushes.White, speaker);
+                Line(g, "#a5d8bb", 13, 14, 86, 80);
+                g.FillEllipse(Brushes.White, 23, 65, 30, 30);
             }
-            float cx = f * 0.71f, shaft = f * (small ? 0.12f : 0.09f), head = f * (small ? 0.30f : 0.26f);
-            using (var s = RoundRect(cx - shaft / 2, f * 0.22f, shaft, f * 0.36f, shaft / 2)) g.FillPath(Brushes.White, s);
-            g.FillPolygon(Brushes.White, new[] { new PointF(cx - head / 2 - f * 0.02f, f * 0.52f), new PointF(cx + head / 2 + f * 0.02f, f * 0.52f), new PointF(cx, f * 0.78f) });
+            else
+            {
+                Line(g, "#8ccba8", 10, 18, 82, 77);
+                Line(g, "#ffffff", 10, 18, 42, 77);
+                g.FillEllipse(Brushes.White, 31, 65, 24, 24);
+            }
         }
         return bmp;
     }
@@ -54,7 +76,7 @@ static class MakeIcon
     {
         string ico = args.Length > 0 ? args[0] : "app.ico";
         string preview = args.Length > 1 ? args[1] : null;
-        int[] sizes = { 16, 24, 32, 48, 64, 256 };
+        int[] sizes = { 16, 20, 24, 32, 40, 48, 64, 256 };
         var pngs = new List<byte[]>();
         foreach (int s in sizes)
         {

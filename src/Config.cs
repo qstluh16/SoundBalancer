@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.2.5";
+        public const string Version = "1.4.0";
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
@@ -68,6 +68,7 @@ namespace SoundBalancer
         public int ActiveMinPercent = 0;  // size-proportional: never duck below this % (0 = no floor)
         public bool AgcOn = true;
         public double AgcTarget = -20.0;
+        public bool InDuck = true, InAgc = true;   // which of the two lists show this app; the other one treats it like any unlisted app
 
         public TargetCfg Clone() { return (TargetCfg)MemberwiseClone(); }
 
@@ -82,6 +83,8 @@ namespace SoundBalancer
             d["active_min_percent"] = ActiveMinPercent;
             d["agc_on"] = AgcOn;
             d["agc_target"] = AgcTarget;
+            d["in_duck"] = InDuck;
+            d["in_agc"] = InAgc;
             return d;
         }
     }
@@ -91,6 +94,7 @@ namespace SoundBalancer
         public string Name = "";
         public string Title = "";
         public double Threshold = AppInfo.DefaultTriggerThreshold;
+        public bool On = true;            // only the microphone can be switched off
 
         public Dictionary<string, object> ToJson()
         {
@@ -98,6 +102,7 @@ namespace SoundBalancer
             d["name"] = Name;
             d["title"] = Title;
             d["threshold"] = Threshold;
+            d["on"] = On;
             return d;
         }
     }
@@ -261,8 +266,44 @@ namespace SoundBalancer
             t.ActiveMinPercent = ClampI(item.ContainsKey("active_min_percent") ? item["active_min_percent"] : b.ActiveMinPercent, 0, 100);
             t.AgcOn = item.ContainsKey("agc_on") ? Truthy(item["agc_on"]) : b.AgcOn;
             t.AgcTarget = ClampD(item.ContainsKey("agc_target") ? item["agc_target"] : b.AgcTarget, -60, 0);
+            t.InDuck = !item.ContainsKey("in_duck") || Truthy(item["in_duck"]);
+            t.InAgc = !item.ContainsKey("in_agc") || Truthy(item["in_agc"]);
             t.Name = item.ContainsKey("name") ? Str(item["name"]) : null;
             return t;
+        }
+
+        /// <summary>Puts an app on one of the two lists, starting from the default row's values. False: already there.</summary>
+        public static bool AddTarget(Settings s, string name, bool duck)
+        {
+            var t = s.TargetApps.FirstOrDefault(a => AppInfo.Fold(a.Name) == AppInfo.Fold(name));
+            if (t != null && (duck ? t.InDuck : t.InAgc)) return false;
+            var d = s.DefaultTarget;
+            if (t == null)
+            {
+                s.TargetApps.Add(t = NewTarget(name, d));
+                t.InDuck = t.InAgc = false;
+            }
+            if (duck)
+            {
+                t.InDuck = t.ActiveOn = true;
+                t.ActiveThreshold = d.ActiveThreshold;
+                t.ActiveRatio = d.ActiveRatio;
+                t.ActivePercent = d.ActivePercent;
+                t.ActiveMinPercent = d.ActiveMinPercent;
+            }
+            else
+            {
+                t.InAgc = t.AgcOn = true;
+                t.AgcTarget = d.AgcTarget;
+            }
+            return true;
+        }
+
+        /// <summary>Takes an app off one list only; the default row applies to it there from now on.</summary>
+        public static void RemoveTarget(Settings s, TargetCfg t, bool duck)
+        {
+            if (duck) t.InDuck = false; else t.InAgc = false;
+            if (!t.InDuck && !t.InAgc) s.TargetApps.Remove(t);
         }
 
         public static TargetCfg NewTarget(string name, TargetCfg from)
@@ -308,7 +349,8 @@ namespace SoundBalancer
             s.LoudnessCap = IntBool(V("loudness_cap"), true);
             s.AgcMasterBoost = IntBool(V("agc_master_boost"), false);
             s.RestoreMode = Str(V("restore_mode")) == "fixed" ? "fixed" : "original";
-            s.ActiveStyle = Str(V("active_style")) == "comp" ? "comp" : "duck";
+            // only a first start gets the size-proportional default: settings saved without a style meant volume %
+            s.ActiveStyle = values.Count == 0 || Str(V("active_style")) == "comp" ? "comp" : "duck";
             s.TriggerName = Str(V("trigger_name"));
             s.TriggerTitle = Str(V("trigger_title"));
             s.ExcludedProcessNames = AsList(V("excluded_process_names")).Select(Str).Where(n => n.Length > 0)
@@ -323,7 +365,7 @@ namespace SoundBalancer
             var rawThresholds = new List<object>();
             foreach (var d in DictList(V("trigger_apps")))
             {
-                triggers.Add(new TriggerCfg { Name = Str(d["name"]), Title = Str(Get(d, "title")) });
+                triggers.Add(new TriggerCfg { Name = Str(d["name"]), Title = Str(Get(d, "title")), On = !d.ContainsKey("on") || Truthy(d["on"]) });
                 rawThresholds.Add(Get(d, "threshold"));
             }
             // only settings from before the list existed: an empty saved list means the user removed them all
@@ -358,7 +400,8 @@ namespace SoundBalancer
             {
                 string key = AppInfo.Fold(Str(item["name"]));
                 if (!seen.Add(key)) continue;
-                s.TargetApps.Add(SanitizeTarget(item));
+                var t = SanitizeTarget(item);
+                if (t.InDuck || t.InAgc) s.TargetApps.Add(t);
             }
             // Before 2.4 the ducking threshold lived on the target rows and measured the trigger app.
             double fallback = s.DefaultTarget.ActiveThreshold;

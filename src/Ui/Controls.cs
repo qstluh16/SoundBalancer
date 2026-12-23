@@ -12,15 +12,14 @@ namespace SoundBalancer
 {
     static class Theme
     {
-        // iOS system colors (light): grouped background, white cards, system blue / green / red / orange
-        public static readonly Color Bg = H("#F2F2F7"), Surface = H("#FFFFFF"), RowBg = H("#F2F2F7"), Border = H("#E5E5EA");
-        public static readonly Color Ink = H("#1C1C1E"), Muted = H("#6E6E73"), Faint = H("#AEAEB2"), Disabled = H("#C7C7CC");
-        public static readonly Color Accent = H("#007AFF"), AccentHover = H("#0066D6"), AccentSoft = H("#E5F1FF");
-        public static readonly Color Agc = H("#248A3D"), AgcSoft = H("#E3F7E8");
-        public static readonly Color Danger = H("#FF3B30"), DangerHover = H("#D70015"), OkC = H("#34C759"), Warn = H("#FF9500");
-        public static readonly Color Track = H("#E5E5EA"), ChipOff = H("#E5E5EA"), WarnSoft = H("#FFF4E5");
-        public static readonly Color Fill = H("#EFEFF4"), FillHover = H("#E3E3E8");   // iOS gray button / pressed
-        public const int CardRadius = 12;
+        public static readonly Color Bg = H("#F1F4F2"), Surface = H("#FFFFFF"), Border = H("#DBE2DE"), Line = H("#E3E9E5");
+        public static readonly Color Ink = H("#14201A"), Muted = H("#46534C"), Faint = H("#87938C"), Disabled = H("#A9B3AD");
+        public static readonly Color Accent = H("#0E7A41"), AccentHover = H("#0B6335"), AccentSoft = H("#EAF6EF"), AccentSoftHover = H("#D5ECDF");
+        public static readonly Color Level = H("#12924F"), CutDark = H("#8FD0AB"), CutLight = H("#C9EAD6");   // sound left, sound taken off
+        public static readonly Color Danger = H("#A3241A"), Warn = H("#9A5B00");
+        public static readonly Color Track = H("#E1E7E4"), WarnSoft = H("#FFF4E5");
+        public static readonly Color Fill = H("#E8ECEA"), FillHover = H("#D9DFDC");
+        public const int CardRadius = 8;
         public const string FontName = "Malgun Gothic";
         public static float Scale = 1f;
         static readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
@@ -345,7 +344,7 @@ namespace SoundBalancer
         {
             e.Graphics.Clear(Parent != null ? Parent.BackColor : BackColor);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var brush = new SolidBrush(hover || dragOffset >= 0 ? Theme.H("#AEAEB2") : Theme.H("#C7C7CC")))
+            using (var brush = new SolidBrush(hover || dragOffset >= 0 ? Theme.Faint : Theme.Disabled))
             using (var path = Theme.Rounded(Thumb(), Width / 2))
                 e.Graphics.FillPath(brush, path);
         }
@@ -536,9 +535,9 @@ namespace SoundBalancer
     {
         static readonly Dictionary<string, Color[]> Kinds = new Dictionary<string, Color[]> {
             { "primary", new[] { Theme.Accent, Color.White, Theme.AccentHover } },
-            { "danger", new[] { Theme.Danger, Color.White, Theme.DangerHover } },
-            { "secondary", new[] { Theme.Fill, Theme.Accent, Theme.FillHover } },
-            { "soft", new[] { Theme.AccentSoft, Theme.Accent, Theme.H("#D4E7FF") } },
+            { "remove", new[] { Theme.Surface, Theme.Muted, Theme.H("#FBE3E0") } },
+            { "secondary", new[] { Theme.Fill, Theme.Ink, Theme.FillHover } },
+            { "soft", new[] { Theme.AccentSoft, Theme.Accent, Theme.AccentSoftHover } },
             { "ghost", new[] { Theme.Surface, Theme.Accent, Theme.Fill } } };
         Color bg, fg, hoverBg;
         readonly Color? ghostBg;
@@ -554,6 +553,7 @@ namespace SoundBalancer
             Padding = new Padding(Theme.Px(padx), Theme.Px(pady), Theme.Px(padx), Theme.Px(pady));
             Cursor = Cursors.Hand;
             this.ghostBg = ghostBg;
+            AccessibleRole = AccessibleRole.PushButton;
             SetKind(kind);
         }
 
@@ -580,7 +580,7 @@ namespace SoundBalancer
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Color fill = Enabled ? (hover ? hoverBg : bg) : Color.FromArgb(120, bg);
             using (var brush = new SolidBrush(fill))
-            using (var path = Theme.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), Theme.Px(10)))
+            using (var path = Theme.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), Theme.Px(8)))
                 g.FillPath(brush, path);
             TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? fg : Theme.Disabled,
                 TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -597,10 +597,12 @@ namespace SoundBalancer
         }
     }
 
-    /// <summary>On/off control drawn as an iOS switch (green track, white knob). Same API as a check box.</summary>
+    /// <summary>On/off control drawn as a switch (green track, white knob). Same API as a check box.</summary>
     class Check : Control, IMeasurable
     {
-        bool isChecked;
+        bool isChecked, hidden;
+        /// <summary>Keeps its place but is not drawn (an app row's switch, until the pointer is over the row).</summary>
+        public bool Unseen { get { return hidden; } set { if (value != hidden) { hidden = value; Invalidate(); } } }
         public event Action Changed;
         readonly int box;
 
@@ -612,6 +614,7 @@ namespace SoundBalancer
             Font = font ?? Theme.F(10);
             box = Theme.Px(boxSize * 1.3);     // switch height; width is about 1.65x (iOS 51 x 31)
             Cursor = Cursors.Hand;
+            AccessibleRole = AccessibleRole.CheckButton;
         }
 
         int SwitchW { get { return (int)Math.Round(box * 1.65); } }
@@ -634,8 +637,9 @@ namespace SoundBalancer
             var g = e.Graphics;
             g.Clear(Parent != null ? Parent.BackColor : Theme.Surface);
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (hidden) return;
             var r = new Rectangle(0, (Height - box) / 2, SwitchW - 1, box - 1);
-            Color track = isChecked ? Theme.OkC : Theme.Track;
+            Color track = isChecked ? Theme.Level : Theme.Faint;
             if (!Enabled) track = Color.FromArgb(110, track);
             using (var path = Theme.Rounded(r, box / 2))
             using (var brush = new SolidBrush(track))
@@ -660,108 +664,218 @@ namespace SoundBalancer
         }
     }
 
-    class RadioGroup
+    /// <summary>Half of the tab strip: text, and a line under the chosen one.</summary>
+    class TabButton : Control
     {
-        string value;
-        public readonly List<Radio> Members = new List<Radio>();
-        public event Action Changed;
-        public RadioGroup(string value) { this.value = value; }
-        public string Value
-        {
-            get { return value; }
-            set
-            {
-                if (value == this.value) return;
-                this.value = value;
-                foreach (var r in Members) r.Invalidate();
-                if (Changed != null) Changed();
-            }
-        }
-    }
+        bool selected;
+        public Action Command;
+        public bool Selected { set { selected = value; Invalidate(); } }
 
-    class Radio : Control, IMeasurable
-    {
-        readonly RadioGroup group;
-        readonly string value;
-
-        public Radio(RadioGroup group, string value, string text)
+        public TabButton()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            this.group = group;
-            this.value = value;
-            Text = text;
-            Font = Theme.F(10);
+            Font = Theme.F(11, true);
             Cursor = Cursors.Hand;
-            group.Members.Add(this);
-        }
-
-        int Dot { get { return Theme.Px(16); } }
-
-        public Size MeasureSize(int width)
-        {
-            var s = Lay.Measure(Text, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
-            return new Size(Dot + Theme.Px(7) + s.Width, Math.Max(Dot, s.Height) + Theme.Px(4));
+            AccessibleRole = AccessibleRole.PageTab;
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            g.Clear(Parent != null ? Parent.BackColor : Theme.Surface);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            var r = new Rectangle(0, (Height - Dot) / 2, Dot - 1, Dot - 1);
-            bool on = group.Value == value;
-            if (on)
-            {
-                using (var brush = new SolidBrush(Enabled ? Theme.Accent : Color.FromArgb(110, Theme.Accent))) g.FillEllipse(brush, r);
-                using (var pen = new Pen(Color.White, Math.Max(1.6f, Dot / 9f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                    g.DrawLines(pen, new[] { new PointF(r.X + Dot * 0.28f, r.Y + Dot * 0.52f), new PointF(r.X + Dot * 0.44f, r.Y + Dot * 0.67f),
-                                             new PointF(r.X + Dot * 0.73f, r.Y + Dot * 0.35f) });
-            }
-            else
-                using (var pen = new Pen(Enabled ? Theme.Disabled : Theme.Track, Theme.Scale * 1.5f)) g.DrawEllipse(pen, r);
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(Dot + Theme.Px(7), 0, Width - Dot - Theme.Px(7), Height),
-                Enabled ? Theme.Ink : Theme.Faint, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
+            g.Clear(selected ? Theme.Surface : Theme.Bg);
+            using (var line = new SolidBrush(Theme.Border)) { g.FillRectangle(line, 0, 0, Width, 1); g.FillRectangle(line, 0, Height - 1, Width, 1); }
+            if (selected) using (var b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, 0, Height - Theme.Px(3), Width, Theme.Px(3));
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, selected ? Theme.Accent : Theme.Muted,
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
 
-        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Left && Enabled && ClientRectangle.Contains(e.Location)) group.Value = value;
+            if (e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location) && Command != null) Command();
         }
     }
 
-    /// <summary>Level bar (−60…0 dB) with threshold marker and a gain-reduction strip.</summary>
-    class Meter : Control
+    /// <summary>Level bar (−60…0 dB): the sound that is left is solid, what was taken off (or added) is striped, and a
+    /// black handle sets the threshold or target. Drag it, or use the arrow keys.</summary>
+    class LevelBar : Control
     {
-        readonly bool showGr;
-        double level = AppInfo.MeterFloorDb, gr;
-        double? threshold;
+        double heard = AppInfo.MeterFloorDb, left = AppInfo.MeterFloorDb, value;
+        readonly Action<double> onChange;      // null: a plain meter
+        readonly bool handle;
+        bool dragging;
         string drawn;
 
-        public Meter(int height, Color bg, bool showGr = true)
+        public LevelBar(string name, Color bg, double? value = null, Action<double> onChange = null)
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            Height = height;
+            Height = Theme.Px(34);
             BackColor = bg;
-            this.showGr = showGr;
+            handle = value.HasValue;
+            this.value = value ?? 0;
+            this.onChange = onChange;
+            TabStop = onChange != null;
+            SetStyle(ControlStyles.Selectable, TabStop);
+            if (TabStop) Cursor = Cursors.SizeWE;
+            AccessibleName = name;
         }
 
-        static double X(double db, int width)
+        public double Value
         {
-            return Math.Max(0.0, Math.Min(1.0, (db - AppInfo.MeterFloorDb) / -AppInfo.MeterFloorDb)) * width;
+            get { return value; }
+            set
+            {
+                double v = Math.Max(AppInfo.MeterFloorDb, Math.Min(0.0, Math.Round(value)));
+                if (v == this.value) return;
+                this.value = v;
+                Invalidate();
+                if (onChange != null) onChange(v);
+            }
         }
 
-        public void SetValues(double levelDb, double? thresholdDb, double grDb)
+        /// <summary>The level heard before our change and the level left after it.</summary>
+        public void Show(double heardDb, double leftDb)
         {
-            level = levelDb;
-            threshold = thresholdDb;
-            gr = grDb;
-            // redraw only when something visible changed (a fifth of a dB)
-            string key = Math.Round(levelDb * 5) + "|" + thresholdDb + "|" + Math.Round(grDb * 5);
+            string key = Math.Round(heardDb * 5) + "|" + Math.Round(leftDb * 5);    // redraw only for a fifth of a dB
             if (key == drawn) return;
             drawn = key;
+            heard = heardDb;
+            left = leftDb;
+            Invalidate();
+        }
+
+        int Pad { get { return Theme.Px(8); } }
+        int X(double db) { return Pad + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, (db - AppInfo.MeterFloorDb) / -AppInfo.MeterFloorDb)) * (Width - 2 * Pad)); }
+        Color Dim(Color c) { return Enabled ? c : Color.FromArgb((c.R * 2 + BackColor.R * 3) / 5, (c.G * 2 + BackColor.G * 3) / 5, (c.B * 2 + BackColor.B * 3) / 5); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int h = Theme.Px(12), y = (Height - h) / 2;
+            var track = new Rectangle(Pad, y, Width - 2 * Pad, h);
+            if (track.Width <= 0) return;
+            using (var path = Theme.Rounded(track, Theme.Px(4)))
+            using (var bg = new SolidBrush(Dim(Theme.Track)))
+            using (var solid = new SolidBrush(Dim(Theme.Level)))
+            {
+                g.FillPath(bg, path);
+                g.SetClip(path);
+                int lo = X(Math.Min(heard, left)), hi = X(Math.Max(heard, left));
+                g.FillRectangle(solid, Pad, y, lo - Pad, h);
+                if (hi > lo)
+                {
+                    using (var light = new SolidBrush(Dim(Theme.CutLight))) g.FillRectangle(light, lo, y, hi - lo, h);
+                    g.IntersectClip(new Rectangle(lo, y, hi - lo, h));
+                    using (var stripe = new Pen(Dim(Theme.CutDark), Theme.Px(4)))
+                        for (int x = Pad - h; x < hi + h; x += Theme.Px(9)) g.DrawLine(stripe, x, y + h, x + h / 2, y);
+                }
+                g.ResetClip();
+            }
+            if (handle)
+            {
+                int w = Theme.Px(12), x = X(value) - w / 2, m = Theme.Px(4);
+                var knob = new Rectangle(x, m, w, Height - 1 - 2 * m);
+                using (var white = new SolidBrush(BackColor)) using (var p = Theme.Rounded(Rectangle.Inflate(knob, Theme.Px(2), Theme.Px(2)), Theme.Px(7))) g.FillPath(white, p);
+                using (var ink = new SolidBrush(Dim(Theme.Ink))) using (var p = Theme.Rounded(knob, Theme.Px(5))) g.FillPath(ink, p);
+                using (var grip = new Pen(BackColor, Math.Max(1, Theme.Px(1.5)))) g.DrawLine(grip, X(value), knob.Y + Theme.Px(8), X(value), knob.Bottom - Theme.Px(8));
+            }
+            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle);
+        }
+
+        void FromMouse(int x) { Value = AppInfo.MeterFloorDb + (double)(x - Pad) / Math.Max(1, Width - 2 * Pad) * -AppInfo.MeterFloorDb; }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (onChange == null || e.Button != MouseButtons.Left) return;
+            Focus();
+            dragging = true;
+            if (Math.Abs(e.X - X(value)) > Theme.Px(8)) FromMouse(e.X);     // on the handle itself: nothing moves until it is dragged
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); if (dragging) FromMouse(e.X); }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); dragging = false; }
+        protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); if (!Capture) dragging = false; }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+
+        static int Step(Keys k)
+        {
+            switch (k)
+            {
+                case Keys.Left: case Keys.Down: return -1;
+                case Keys.Right: case Keys.Up: return 1;
+                case Keys.PageDown: return -5;
+                case Keys.PageUp: return 5;
+                case Keys.Home: return -60;
+                case Keys.End: return 60;
+                default: return 0;
+            }
+        }
+
+        protected override bool IsInputKey(Keys keyData) { return Step(keyData) != 0 || base.IsInputKey(keyData); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (onChange == null || Step(e.KeyData) == 0) return;
+            Value += Step(e.KeyData);
+            e.Handled = true;
+        }
+
+        protected override AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+
+        class Acc : ControlAccessibleObject
+        {
+            readonly LevelBar bar;
+            public Acc(LevelBar bar) : base(bar) { this.bar = bar; }
+            public override AccessibleRole Role { get { return bar.onChange != null ? AccessibleRole.Slider : AccessibleRole.ProgressBar; } }
+            public override string Value
+            {
+                get { return (bar.handle ? bar.value : bar.left).ToString("F0"); }
+                set { double v; if (bar.onChange != null && double.TryParse(value, out v)) bar.Value = v; }
+            }
+        }
+    }
+
+    /// <summary>An app's own icon, or a drawn one (the microphone, "every other app", an app that is not running).</summary>
+    class AppIcon : Control
+    {
+        static readonly Dictionary<string, Bitmap> found = new Dictionary<string, Bitmap>();
+        readonly string app;      // null: every other app
+        Bitmap image;
+
+        public AppIcon(string app, Color bg, int size = 24)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            this.app = app;
+            BackColor = bg;
+            Size = new Size(Theme.Px(size), Theme.Px(size));
+            Look();
+        }
+
+        public AppIcon(Bitmap image, int size) : this("", Theme.Surface, size) { this.image = image; }
+
+        /// <summary>Again later: the app may have been started since.</summary>
+        public void Look()
+        {
+            if (image != null || string.IsNullOrEmpty(app) || app == AppInfo.MicName) return;
+            string key = AppInfo.Fold(app);
+            if (!found.TryGetValue(key, out image))
+            {
+                try
+                {
+                    string path = Processes.PathOf(app);
+                    if (path == null) return;
+                    using (var icon = Icon.ExtractAssociatedIcon(path)) found[key] = image = icon.ToBitmap();
+                }
+                catch { return; }
+            }
             Invalidate();
         }
 
@@ -769,22 +883,30 @@ namespace SoundBalancer
         {
             var g = e.Graphics;
             g.Clear(BackColor);
-            int w = Width, h = Height;
-            int barH = (int)(h * (showGr ? 0.6 : 1.0));
-            using (var track = new SolidBrush(Theme.Track)) g.FillRectangle(track, 0, 0, w, barH);
-            bool over = threshold.HasValue && level > threshold.Value;
-            using (var lv = new SolidBrush(over ? Theme.Warn : Theme.OkC)) g.FillRectangle(lv, 0, 0, (int)X(level, w), barH);
-            if (threshold.HasValue)
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            if (image != null) { g.DrawImage(image, ClientRectangle); return; }
+            g.ScaleTransform(Width / 40f, Height / 40f);       // drawn on a 40 x 40 grid
+            using (var ink = new SolidBrush(Theme.Ink))
+            using (var pen = new Pen(Theme.Ink, 3) { StartCap = LineCap.Round, EndCap = LineCap.Round })
             {
-                int tx = (int)X(threshold.Value, w);
-                using (var ink = new SolidBrush(Theme.Ink)) g.FillRectangle(ink, tx - 1, 0, Math.Max(2, Theme.Px(2)), barH);
-            }
-            if (showGr)
-            {
-                int gy = barH + Math.Max(2, (int)(h * 0.12));
-                using (var track = new SolidBrush(Theme.Track)) g.FillRectangle(track, 0, gy, w, h - gy);
-                int grW = (int)(Math.Min(1.0, gr / 24.0) * w);
-                using (var red = new SolidBrush(Theme.Danger)) g.FillRectangle(red, w - grW, gy, grW, h - gy);
+                if (app == AppInfo.MicName)
+                {
+                    using (var p = Theme.Rounded(new Rectangle(14, 4, 12, 20), 6)) g.FillPath(ink, p);
+                    g.DrawArc(pen, 8, 6, 24, 24, 0, 180);
+                    g.DrawLine(pen, 20, 30, 20, 36);
+                    g.DrawLine(pen, 13, 36, 27, 36);
+                }
+                else if (app == null)
+                    foreach (int x in new[] { 5, 22 }) foreach (int y in new[] { 5, 22 })
+                        using (var p = Theme.Rounded(new Rectangle(x, y, 13, 13), 3)) g.FillPath(ink, p);
+                else
+                {
+                    pen.Color = Theme.Faint;
+                    using (var p = Theme.Rounded(new Rectangle(4, 6, 32, 28), 4)) g.DrawPath(pen, p);
+                    g.DrawLine(pen, 5, 14, 35, 14);
+                }
             }
         }
     }
@@ -863,41 +985,6 @@ namespace SoundBalancer
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             if (Focused) base.OnMouseWheel(e);   // only change the number while editing it
-        }
-    }
-
-    /// <summary>Ratio box: 1 … 10 in half steps, then one more step up is ∞ (a limiter). ∞ is saved as
-    /// Dsp.LimiterRatio, which the Python build also accepts.</summary>
-    class RatioSpin : Spin
-    {
-        const decimal InfinityStep = 10.5m;
-
-        public RatioSpin(double ratio, Action<double> onChange)
-            : base(ratio > Dsp.LimiterAbove ? (double)InfinityStep : ratio, 1, (double)InfinityStep, 0.5,
-                   v => onChange(v > Dsp.LimiterAbove ? Dsp.LimiterRatio : v))
-        {
-            UpdateEditText();
-        }
-
-        protected override void UpdateEditText()
-        {
-            // ChangingText: our own text change, not typing (otherwise reading Value re-validates and loops)
-            if (Value > (decimal)Dsp.LimiterAbove) { ChangingText = true; Text = "∞"; }
-            else base.UpdateEditText();
-        }
-
-        protected override void ValidateEditText()
-        {
-            string t = (Text ?? "").Trim().ToLowerInvariant();
-            double d;
-            if (t == "∞" || t == "inf" || t == "무한" ||
-                (double.TryParse(t, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.CurrentCulture, out d) && d > Dsp.LimiterAbove))
-            {
-                UserEdit = false;
-                Value = InfinityStep;
-                UpdateEditText();
-            }
-            else base.ValidateEditText();
         }
     }
 
@@ -1026,6 +1113,12 @@ namespace SoundBalancer
                 };
             }
             return box;
+        }
+
+        /// <summary>The app's icon with all its sizes, so the title bar and the tray get the bolder small drawing.</summary>
+        public static Icon AppIconAt(Size size)
+        {
+            using (var s = typeof(Ui).Assembly.GetManifestResourceStream("app.ico")) return new Icon(s, size);
         }
 
         /// <summary>(left, top, right, bottom) of the usable area of the monitor the window is on.</summary>

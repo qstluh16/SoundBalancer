@@ -304,8 +304,51 @@ namespace SoundBalancer.Tests
         static readonly List<KeyValuePair<string, Action>> tests = new List<KeyValuePair<string, Action>>();
         static void T(string name, Action body) { tests.Add(new KeyValuePair<string, Action>(name, body)); }
 
-        static int Main()
+        static int Main(string[] args)
         {
+            if (args.Length > 0) { System.Threading.Thread.Sleep(20000); return 0; }     // the running exe of the update test
+            // ── updates ──
+            T("update found, compared and refused", () =>
+            {
+                string at = "https://github.com/qstluh16/SoundBalancer/releases/download/v1.10.0/a.exe";
+                Func<string, string, string> json = (url, digest) => "{\"tag_name\":\"v1.10.0\",\"assets\":[{\"browser_download_url\":\"x.txt\",\"size\":1},{\"browser_download_url\":\"" +
+                    url + "\",\"size\":7,\"digest\":" + digest + "}]}";
+                var r = Updater.Newer(json(at, "\"sha256:ab\""), "1.9.3");
+                A.Eq(r.Version + r.Url + r.Sha + r.Size, "1.10.0" + at + "ab7");
+                A.True(Updater.Newer(json(at, "\"sha256:ab\""), "1.10.0") == null, "same version");
+                A.True(Updater.Newer(json(at, "\"sha256:ab\""), "2.0.0") == null, "older on GitHub");
+                foreach (string bad in new[] { json(at, "null"), json("https://example.com/a.exe", "\"sha256:ab\"") })
+                {
+                    bool threw = false;
+                    try { Updater.Newer(bad, "1.0.0"); } catch (System.IO.InvalidDataException) { threw = true; }
+                    A.True(threw, bad);
+                }
+            });
+            T("update swaps a running exe", () =>
+            {
+                string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "sb_update_" + AppInfo.OwnPid);
+                System.IO.Directory.CreateDirectory(dir);
+                try
+                {
+                    foreach (string name in new[] { "앱 v1.2.5.exe", "app.exe" })
+                    {
+                        string exe = System.IO.Path.Combine(dir, name), now = System.IO.Path.Combine(dir, name.Replace("1.2.5", "1.3.0"));
+                        System.IO.File.Copy(System.Reflection.Assembly.GetExecutingAssembly().Location, exe);
+                        using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, "--wait") { UseShellExecute = false }))
+                        {
+                            var olds = new List<string>();
+                            A.Eq(Updater.Place(new byte[] { 1, 2 }, exe, "1.3.0", olds), now);
+                            A.Eq(System.IO.File.ReadAllBytes(now).Length, 2);
+                            A.Eq(string.Join("|", olds), name == "app.exe" ? exe + ".old" : exe);
+                            A.True(System.IO.File.Exists(olds[0]), "the old one is kept until the new one runs");
+                            p.Kill();
+                            p.WaitForExit();
+                        }
+                    }
+                }
+                finally { System.IO.Directory.Delete(dir, true); }
+            });
+
             // ── DSP ──
             T("knee", () =>
             {
@@ -1727,6 +1770,56 @@ namespace SoundBalancer.Tests
                 A.Eq(h.S.PreFaderApps.Count + h.S.FaderCheckedApps.Count, 0, "verdicts while protected");
                 h.ProtectedPids.Clear(); h.Run(60);
                 A.True(h.S.FaderCheckedApps.Contains("browser.exe"), "checked once adjusted");
+            });
+            // ── 1.4.0 ──
+            T("size-proportional is the default only for a first start", () =>
+            {
+                A.Eq(Config.Sanitize(null).ActiveStyle, "comp");
+                A.Eq(Config.Sanitize(new Dictionary<string, object> { { "smooth_volume", 1 } }).ActiveStyle, "duck");
+            });
+            T("old target apps are on both lists; removing from one keeps the other", () =>
+            {
+                var s = Config.Sanitize(new Dictionary<string, object> { { "agc_release", 4 },
+                    { "target_apps", new[] { "{\"name\": \"Game.exe\", \"active_on\": false, \"active_ratio\": 6, \"agc_target\": -18}" } } });
+                var g = s.TargetApps[0];
+                A.True(g.InDuck && g.InAgc && !g.ActiveOn, "both lists, still switched off");
+                A.False(Config.AddTarget(s, "game.EXE", true), "already listed");
+                Config.RemoveTarget(s, g, true);
+                Config.Write(s, Harness.TestKey);
+                s = Config.Load(Harness.TestKey);
+                g = s.TargetApps[0];
+                A.True(!g.InDuck && g.InAgc, "saved"); A.Eq(g.AgcTarget, -18.0);
+                A.True(Config.AddTarget(s, "Game.exe", true)); A.Eq(s.TargetApps.Count, 1);
+                A.True(g.ActiveOn); A.Eq(g.ActiveRatio, 4.0, "default row's value"); A.Eq(g.AgcTarget, -18.0, "other list untouched");
+                Config.RemoveTarget(s, g, true); Config.RemoveTarget(s, g, false);
+                A.Eq(s.TargetApps.Count, 0);
+            });
+            T("each list falls back to the default row by itself", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; });
+                h.Discord(level: -10);
+                h.S.DefaultTarget.ActiveOn = true; h.S.DefaultTarget.ActivePercent = 50;
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; t.InDuck = false; t.AgcOn = false; });
+                var v = h.AddApp("Game.exe", 7);
+                h.Run(2); A.Near(v.V, 0.5, 0.01, "default row");
+                h.S.TargetApps[0].InDuck = true; h.Run(2); A.Near(v.V, 0.2, 0.01, "own row");
+                h.S.TargetApps[0].InDuck = false; h.S.ExcludedProcessNames.Add("game.exe"); h.Run(2);
+                A.Near(v.V, 1.0, 0.01, "excluded, and not on this list");
+            });
+            T("microphone off: remembered, never heard, no stale reading", () =>
+            {
+                var s = Config.Sanitize(null);
+                s.TriggerApps.Add(new TriggerCfg { Name = AppInfo.MicName, Threshold = -33, On = false });
+                Config.Write(s, Harness.TestKey);
+                s = Config.Load(Harness.TestKey);
+                A.False(s.TriggerApps[0].On); A.Eq(s.TriggerApps[0].Threshold, -33.0);
+                var h = duck(x => { x.ActiveStyle = "duck"; x.RestoreHoldMs = 0; });
+                h.Discord(level: -10);
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 20; });
+                var v = h.AddApp("Game.exe", 7);
+                h.Run(1); A.True(h.GateOn && h.TriggerReadings.Count == 1);
+                h.S.TriggerApps[0].On = false; h.Run(2);
+                A.Near(v.V, 1.0, 0.01); A.False(h.GateOn); A.Eq(h.TriggerReadings.Count, 0);
             });
             Func<SessionWatcher, int> list = w => w.Refresh((ctl, sid, dev) => new SessionEntry { Pid = 5, Name = "g" }).Count;
             Func<FEn, SessionWatcher> watch = en =>
