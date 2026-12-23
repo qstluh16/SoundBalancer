@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.2.3";
+        public const string Version = "1.2.4";
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
@@ -326,7 +326,8 @@ namespace SoundBalancer
                 triggers.Add(new TriggerCfg { Name = Str(d["name"]), Title = Str(Get(d, "title")) });
                 rawThresholds.Add(Get(d, "threshold"));
             }
-            if (triggers.Count == 0 && s.TriggerName.Length > 0)
+            // only settings from before the list existed: an empty saved list means the user removed them all
+            if (triggers.Count == 0 && !Has("trigger_apps") && s.TriggerName.Length > 0)
             {
                 triggers.Add(new TriggerCfg { Name = s.TriggerName, Title = s.TriggerTitle });
                 rawThresholds.Add(null);

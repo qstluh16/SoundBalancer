@@ -247,7 +247,13 @@ namespace SoundBalancer
                         pair.Value.Manager.GetSessionEnumerator(out sessions);     // the call that leaks in Windows
                         sessions.GetCount(out count);
                     }
-                    catch { devicesAt = -1e9; continue; }
+                    catch
+                    {
+                        // The audio service restarted: this object never works again. Drop the device, so the next
+                        // device refresh (within DevicesS) opens it anew and lists its sessions.
+                        Forget(pair.Key);
+                        continue;
+                    }
                     for (int i = 0; i < count; i++)
                     {
                         try
@@ -282,7 +288,7 @@ namespace SoundBalancer
                 {
                     bool expired;
                     try { int state; pair.Value.Ctl.GetState(out state); expired = state == 2; }
-                    catch { expired = true; }
+                    catch { expired = true; Dirty = true; }    // not a normal close: list again
                     if (expired) entries.Remove(pair.Key);
                 }
             }
@@ -501,8 +507,50 @@ namespace SoundBalancer
             return current != null && string.Equals(current, name, StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>The given processes plus their children and (up to a shell) their parents.</summary>
-        public static HashSet<int> Family(IEnumerable<int> pids)
+        /// <summary>The main process of an app without a visible window (closed to the tray): the one not started by
+        /// another process of the same name. 0 when it is not running.</summary>
+        public static int MainPid(string name)
+        {
+            Refresh();
+            foreach (var kv in snapshot)
+            {
+                Info parent;
+                if (string.Equals(kv.Value.Name, name, StringComparison.OrdinalIgnoreCase) &&
+                    !(snapshot.TryGetValue(kv.Value.Parent, out parent) && string.Equals(parent.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    return kv.Key;
+            }
+            return 0;
+        }
+
+        /// <summary>The folder of a process's exe with a trailing separator, or null when Windows won't tell.</summary>
+        static string Folder(int pid)
+        {
+            IntPtr handle = Native.OpenProcess(0x1000, false, pid);    // PROCESS_QUERY_LIMITED_INFORMATION
+            if (handle == IntPtr.Zero) return null;
+            try
+            {
+                var buffer = new StringBuilder(1024);
+                int size = buffer.Capacity;
+                return Native.QueryFullProcessImageNameW(handle, 0, buffer, ref size)
+                    ? System.IO.Path.GetDirectoryName(buffer.ToString()).TrimEnd('\\') + "\\" : null;
+            }
+            finally { Native.CloseHandle(handle); }
+        }
+
+        /// <summary>A different app that merely was started by this one (a browser opened by a Discord link), not one of
+        /// its helpers: installed in an unrelated folder. When in doubt it is a helper.</summary>
+        public static bool IsOtherApp(string folder, string otherFolder, string otherName)
+        {
+            if (folder == null || otherFolder == null || AppInfo.Fold(otherName) == "msedgewebview2.exe") return false;
+            return !folder.StartsWith(otherFolder, StringComparison.OrdinalIgnoreCase) &&
+                   !otherFolder.StartsWith(folder, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The given processes plus their children and (up to a shell) their parents. Other apps among them are
+        /// left out; those that were started from below a given process are reported in strangers.</summary>
+        public static HashSet<int> Family(IEnumerable<int> pids) { return Family(pids, new HashSet<int>()); }
+
+        public static HashSet<int> Family(IEnumerable<int> pids, HashSet<int> strangers)
         {
             Refresh();
             var protectedPids = new HashSet<int>(pids);
@@ -520,6 +568,7 @@ namespace SoundBalancer
             foreach (int root in protectedPids.ToList())
             {
                 if (!snapshot.ContainsKey(root)) continue;
+                string home = Folder(root);
                 var stack = new Stack<int>();
                 stack.Push(root);
                 var visited = new HashSet<int>();
@@ -527,7 +576,13 @@ namespace SoundBalancer
                 {
                     int p = stack.Pop();
                     if (!visited.Add(p)) continue;
-                    protectedPids.Add(p);
+                    // (a stranger's own children are strangers too: the app's capture hears them all)
+                    if (p != root && (strangers.Contains(p) || IsOtherApp(home, Folder(p), snapshot[p].Name)))
+                    {
+                        strangers.Add(p);
+                        if (children.ContainsKey(p)) foreach (int k in children[p]) strangers.Add(k);
+                    }
+                    else protectedPids.Add(p);
                     List<int> kids;
                     if (children.TryGetValue(p, out kids)) foreach (int k in kids) stack.Push(k);
                 }
@@ -539,7 +594,7 @@ namespace SoundBalancer
                     int parent = info.Parent;
                     Info parentInfo;
                     if (parent == 0 || parent == current || !snapshot.TryGetValue(parent, out parentInfo)) break;
-                    if (stopNames.Contains(parentInfo.Name)) break;
+                    if (stopNames.Contains(parentInfo.Name) || IsOtherApp(home, Folder(parent), parentInfo.Name)) break;
                     protectedPids.Add(parent);
                     current = parent;
                 }

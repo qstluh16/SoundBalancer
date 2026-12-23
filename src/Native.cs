@@ -212,6 +212,12 @@ namespace SoundBalancer
         [DllImport("kernel32.dll")]
         public static extern bool CloseHandle(IntPtr handle);
 
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, StringBuilder path, ref int size);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr CreateToolhelp32Snapshot(int flags, int pid);
 

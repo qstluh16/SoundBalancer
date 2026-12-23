@@ -101,10 +101,10 @@ namespace SoundBalancer
             var matches = E.Apps.Where(a => AppInfo.Fold(a.Name) == name).ToList();
             if (!string.IsNullOrEmpty(holder.Title))
                 matches = matches.OrderBy(a => string.Equals(a.Title, holder.Title, StringComparison.OrdinalIgnoreCase) ? 0 : 1).ToList();
-            if (matches.Count == 0)
+            int pid = matches.Count > 0 ? matches[0].Pid : Processes.MainPid(holder.Name);
+            if (pid == 0)
                 throw new InvalidOperationException(holder.Name + " 이(가) 지금 소리를 내고 있지 않습니다.\n" +
                                                     "앱을 켜고 소리가 한 번 나게 한 뒤 다시 눌러 주세요.");
-            int pid = matches[0].Pid;
             ILevelSource running;
             if (E.Running && E.Captures.TryGetValue(pid, out running)) return () => E.ReadLevel(running);
             if (!E.Running) E.ScanSessions();       // learn our own mixer volume so readings can be corrected

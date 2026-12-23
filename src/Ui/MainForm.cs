@@ -49,11 +49,11 @@ namespace SoundBalancer
         Txt stateDot, statusLabel;
         VBox triggerList, targetList;
         ComboBox appBox, targetBox;
-        Dictionary<string, TriggerRow> triggerMeters = new Dictionary<string, TriggerRow>();
+        List<TriggerRow> triggerMeters = new List<TriggerRow>();     // the same app can be listed twice
         Dictionary<string, TargetRow> targetRows = new Dictionary<string, TargetRow>();
         Txt defaultReadout, defaultAgcLabel;
         NotifyIcon tray;
-        bool quitting;
+        bool quitting, resumeIfStaying;
         object saveJob, trimJob;
         readonly Timer tickTimer = new Timer { Interval = AudioEngine.TickMs };
         double lastTick;
@@ -197,7 +197,7 @@ namespace SoundBalancer
             left.Content.ClearItems();
             body.Content.SuspendLayout();
             body.Content.ClearItems();
-            triggerMeters = new Dictionary<string, TriggerRow>();
+            triggerMeters = new List<TriggerRow>();
             targetRows = new Dictionary<string, TargetRow>();
             defaultReadout = defaultAgcLabel = null;
             appBox = targetBox = null;
@@ -250,7 +250,7 @@ namespace SoundBalancer
         void RefreshTriggerList()
         {
             triggerList.ClearItems();
-            triggerMeters = new Dictionary<string, TriggerRow>();
+            triggerMeters = new List<TriggerRow>();
             var apps = S.TriggerApps;
             if (apps.Count == 0)
             {
@@ -277,7 +277,7 @@ namespace SoundBalancer
                 // own row: the left column is narrow, and beside the threshold it got cut off
                 item.Add(new HBox(Theme.RowBg), Ui.P(0, 4, 0, 0))
                     .Left(new FlatButton("측정해서 정하기", () => OpenMeasureDialog(app, spin), "ghost", Theme.F(9), 8, 2, Theme.RowBg));
-                triggerMeters[AppInfo.Fold(app.Name)] = new TriggerRow { Meter = meter, Readout = readout, Cfg = app };
+                triggerMeters.Add(new TriggerRow { Meter = meter, Readout = readout, Cfg = app });
             }
         }
 
@@ -693,15 +693,15 @@ namespace SoundBalancer
         void UpdateLiveMeters()
         {
             var levels = E.TriggerReadings;     // what the gate read this tick (no second read)
-            foreach (var kv in triggerMeters)
+            foreach (var row in triggerMeters)
             {
-                var row = kv.Value;
+                string ncf = AppInfo.Fold(row.Cfg.Name);
                 if (row.Meter.IsDisposed) continue;
                 double level;
-                bool has = levels.TryGetValue(kv.Key, out level);
+                bool has = levels.TryGetValue(ncf, out level);
                 if (!has) level = AppInfo.MeterFloorDb;
                 row.Meter.SetValues(level, row.Cfg.Threshold, 0.0);
-                if (kv.Key == AppInfo.MicName && (E.MicCapture == null || !E.MicCapture.Active)) row.Readout.Set("마이크 쓰는 앱 없음", Theme.Muted);
+                if (ncf == AppInfo.MicName && (E.MicCapture == null || !E.MicCapture.Active)) row.Readout.Set("마이크 쓰는 앱 없음", Theme.Muted);
                 else if (!has) row.Readout.Set("실행 대기", Theme.Muted);
                 else if (level > row.Cfg.Threshold) row.Readout.Set(F0(level) + " dB · 감지됨", Theme.Warn);
                 else row.Readout.Set(F0(level) + " dB", level > AppInfo.MeterFloorDb + 0.5 ? Theme.OkC : Theme.Muted);
@@ -783,7 +783,7 @@ namespace SoundBalancer
 
         public void UpdateIdleMeters()
         {
-            foreach (var row in triggerMeters.Values)
+            foreach (var row in triggerMeters)
             {
                 if (row.Meter.IsDisposed) continue;
                 row.Meter.SetValues(AppInfo.MeterFloorDb, row.Cfg.Threshold, 0.0);
@@ -925,12 +925,36 @@ namespace SoundBalancer
             UpdateIdleMeters();
         }
 
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg != 0x0016 || !resumeIfStaying) return;      // WM_ENDSESSION
+            resumeIfStaying = false;
+            if (m.WParam == IntPtr.Zero) BeginInvoke(new Action(() => AutoStartMonitoring()));   // shutdown cancelled
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            StopTray();
+            base.OnFormClosed(e);
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             if (quitting) { base.OnFormClosing(e); return; }
+            if (e.CloseReason == CloseReason.WindowsShutDown)
+            {
+                // Windows asks before it shuts down, and the user can still cancel: put every volume back, but stay
+                // usable (the tray icon stays) and go on if the shutdown does not happen (WndProc)
+                resumeIfStaying |= E.Running;
+                Stop(false);
+                SaveSettings();
+                base.OnFormClosing(e);
+                return;
+            }
             if (e.CloseReason != CloseReason.UserClosing)
             {
-                // Windows is shutting down or signing out: put every volume back now
+                // closed from outside (Task Manager): put every volume back now
                 quitting = true;
                 Stop(false);
                 SaveSettings();

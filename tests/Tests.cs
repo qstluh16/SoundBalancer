@@ -275,6 +275,28 @@ namespace SoundBalancer.Tests
         }
     }
 
+    // ── fakes for the session list (managed stand-ins for the Core Audio objects) ──
+    class RealSync : AudioEngine {
+      public override ILevelSource MakeCapture(int pid) { return new FakeTrigger(-20); }
+    }
+    class FEnum : IAudioSessionEnumerator { public FCtl C; public void GetCount(out int n){n=1;} public void GetSession(int i,out IAudioSessionControl2 s){s=C;} }
+    class FMgr : IAudioSessionManager2 { public bool Fail; public FCtl C=new FCtl();
+      public void GetAudioSessionControl(IntPtr a,int b,out IntPtr c){c=IntPtr.Zero;} public void GetSimpleAudioVolume(IntPtr a,int b,out IntPtr c){c=IntPtr.Zero;}
+      public void GetSessionEnumerator(out IAudioSessionEnumerator s){ if(Fail) throw new Exception("service down"); s=new FEnum{C=C}; }
+      public void RegisterSessionNotification(IAudioSessionNotification n){} public void UnregisterSessionNotification(IAudioSessionNotification n){}
+      public void RegisterDuckNotification(string s,IntPtr n){} public void UnregisterDuckNotification(IntPtr n){} }
+    class FCtl : IAudioSessionControl2 { public bool Fail;
+      public void GetState(out int s){ if(Fail) throw new Exception("dead"); s=1;} public void GetDisplayName(out string n){n="";} public void SetDisplayName(string n,IntPtr e){}
+      public void GetIconPath(out string p){p="";} public void SetIconPath(string p,IntPtr e){} public void GetGroupingParam(out Guid g){g=Guid.Empty;} public void SetGroupingParam(IntPtr g,IntPtr e){}
+      public void RegisterAudioSessionNotification(IntPtr c){} public void UnregisterAudioSessionNotification(IntPtr c){}
+      public void GetSessionIdentifier(out string i){i="p";} public void GetSessionInstanceIdentifier(out string i){i="sid";} public void GetProcessId(out int p){p=5;}
+      public int IsSystemSoundsSession(){return 1;} public void SetDuckingPreference(bool o){} }
+    class FDev : IMMDevice { public FEn E; public void Activate(ref Guid i,int c,IntPtr p,out object o){o=E.Mgr;} public void OpenPropertyStore(int a,out IntPtr p){p=IntPtr.Zero;} public void GetId(out string i){i="fake";} public void GetState(out int s){s=1;} }
+    class FCol : IMMDeviceCollection { public FEn E; public void GetCount(out int n){n=1;} public void Item(int i,out IMMDevice d){d=new FDev{E=E};} }
+    class FEn : IMMDeviceEnumerator { public FMgr Mgr=new FMgr();
+      public void EnumAudioEndpoints(int f,int s,out IMMDeviceCollection d){d=new FCol{E=this};} public void GetDefaultAudioEndpoint(int f,int r,out IMMDevice e){e=new FDev{E=this};}
+      public void GetDevice(string i,out IMMDevice d){d=new FDev{E=this};} public void RegisterEndpointNotificationCallback(IntPtr c){} public void UnregisterEndpointNotificationCallback(IntPtr c){} }
+
     static class Program
     {
         static double Db(double v) { return 20 * Math.Log10(v); }
@@ -1584,6 +1606,146 @@ namespace SoundBalancer.Tests
                 sane(vol, "game");
                 int muted = h.DiagnosticLines.Count(l => l.Contains("OWN_MUTED"));
                 A.True(muted <= 2, "muted warning logged " + muted + " times");
+            });
+
+            // ── 1.2.4 ──
+            T("removing every trigger app survives a restart", () =>
+            {
+                var s = Config.Sanitize(null);
+                s.TriggerName = "Discord.exe";
+                Config.Write(s, Harness.TestKey);
+                A.Eq(Config.Load(Harness.TestKey).TriggerApps.Count, 0);
+            });
+            foreach (double volume in new[] { 1.0, 0.8, 0.3 })
+            {
+                double start = volume;
+                T("trigger boost that does not fit under 100 % does not flutter [" + start + "]", () =>
+                {
+                    var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.DuckTriggerBoostDb = 6; s.RestoreHoldMs = 0; });
+                    h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 30; });
+                    var trig = h.Discord();
+                    FakeMeter m;
+                    h.AddApp("Discord.exe", 1, out m, start, -33 - Db(start), 0.05, 0.1);
+                    h.FixedLatencyS = 0.05; h.MeterWindowS = 0.1;
+                    h.ProtectedPids = new HashSet<int> { 1 };
+                    h.Triggers = new List<TriggerTarget> { new TriggerTarget(h.S.TriggerApps[0], 1, m) };
+                    h.AddApp("Game.exe", 7);
+                    int flips = 0; bool last = false;
+                    for (int i = 0; i < 200; i++) { h.Run(0.05); if (h.GateOn != last) { flips++; last = h.GateOn; } }
+                    A.Eq(flips, 1, "gate changes during steady speech");
+                    m.SourceDb = -40 - Db(start); h.Run(2);     // under the threshold, but over it if our boost were counted
+                    A.False(h.GateOn, "lets go");
+                });
+            }
+            T("slider pulled to 0 and back keeps the volume", () =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = false; s.AgcEnabled = true; });
+                h.Target("Game.exe", t => { t.AgcOn = true; t.AgcTarget = -20; });
+                var v = h.AddApp("Game.exe", 7, 1.0, -10);
+                h.Run(10); v.V = 0; h.Run(15);
+                A.Eq(v.V, 0.0, "stays at 0");
+                v.V = 0.5; h.Run(5);
+                A.Near(v.V, 0.316, 0.01, "normalized again");
+                h.FinishRestore();
+                A.Near(v.V, 1.0, 0.02, "after stop");
+            });
+            T("a small step up from 0 does not jump, and a slider moved mid-glide is not overwritten", () =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = false; s.AgcEnabled = true; });
+                h.Target("Game.exe", t => { t.AgcOn = true; t.AgcTarget = -20; });
+                var v = h.AddApp("Game.exe", 7, 1.0, -10);
+                h.Run(10); v.V = 0; h.Run(1); v.V = 0.01; h.Run(0.3);
+                A.Less(v.V, 0.05, "small step");
+                A.True(h.Ramps.Count > 0, "gliding");
+                v.V = 0.316; h.Run(5); h.FinishRestore();
+                A.Greater(v.V, 0.8, "the last position counts");
+            });
+            T("slider at 0 stays at 0 after stop", () =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = false; s.AgcEnabled = true; });
+                h.Target("Game.exe", t => { t.AgcOn = true; t.AgcTarget = -20; });
+                var v = h.AddApp("Game.exe", 7, 1.0, -10);
+                h.Run(10); v.V = 0; h.Run(2); h.FinishRestore();
+                A.Eq(v.V, 0.0);
+            });
+            T("stop during the glide back finishes it", () =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = true; s.RestoreFadeMs = 0; });
+                h.Target("Game.exe", t => { t.ActiveOn = true; t.ActivePercent = 10; });
+                var trig = h.Discord(level: -10);
+                var v = h.AddApp("Game.exe", 7);
+                h.Run(2); trig.Level = -60; h.Run(0.05); h.Run(0.02);
+                A.Less(v.V, 0.9, "still gliding");
+                h.FinishRestore();
+                A.Near(v.V, 1.0, 1e-6);
+            });
+            T("trigger app closed to the tray is still heard, two rows both count", () =>
+            {
+                string exe = System.Diagnostics.Process.GetCurrentProcess().ProcessName + ".exe";
+                var e = new RealSync();
+                e.InitEngine(Config.Sanitize(null), Harness.TestKey);
+                e.S.TriggerApps.Add(new TriggerCfg { Name = exe, Title = "one" });
+                e.S.TriggerApps.Add(new TriggerCfg { Name = exe, Title = "two" });
+                e.SyncTriggerCaptures(1000);       // this test program has no visible window at all
+                A.Eq(e.TriggerTargets.Count, 2, "triggers");
+                A.Eq(e.Captures.Count, 1, "one capture");
+                A.Eq(e.TriggerTargets[0].Pid, AppInfo.OwnPid, "pid");
+            });
+            T("an app started by the trigger app is not part of it", () =>
+            {
+                A.True(Processes.IsOtherApp("C:\\Discord\\app-1\\", "C:\\Brave\\", "brave.exe"));
+                A.False(Processes.IsOtherApp("C:\\Discord\\", "C:\\Discord\\app-1\\", "Discord.exe"), "helper below");
+                A.False(Processes.IsOtherApp("C:\\Discord\\app-1\\", "C:\\Discord\\", "Update.exe"), "launcher above");
+                A.False(Processes.IsOtherApp("C:\\App\\", "C:\\Edge\\", "msedgewebview2.exe"), "embedded browser");
+                A.False(Processes.IsOtherApp("C:\\App\\", null, "x.exe"), "unknown folder");
+                var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ping", "-n 30 127.0.0.1")
+                    { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
+                try
+                {
+                    var e = new RealSync();
+                    e.InitEngine(Config.Sanitize(null), Harness.TestKey);
+                    string exe = System.Diagnostics.Process.GetCurrentProcess().ProcessName + ".exe";
+                    e.S.TriggerApps.Add(new TriggerCfg { Name = exe });
+                    e.SyncTriggerCaptures(1000);
+                    A.False(e.ProtectedPids.Contains(child.Id), "child of another app");
+                    A.True(e.ProtectedPids.Contains(AppInfo.OwnPid), "itself");
+                    A.Eq(e.TriggerTargets.Count, 1, "listens to the whole tree while the child is silent");
+                    e.SessionCache.Add(new SessionEntry { Pid = child.Id, Ncf = "ping.exe" });
+                    e.SyncTriggerCaptures(1001);
+                    A.Eq(e.TriggerTargets.Count, 0, "never hears the child");
+                }
+                finally { child.Kill(); child.WaitForExit(); }
+            });
+            T("no wiggle verdict on an app we leave alone", () =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = true; s.AgcEnabled = true; s.DefaultTarget.AgcOn = true; s.DefaultTarget.AgcTarget = -20; });
+                h.Discord(); h.ProbeEnabled = true; h.MeterWindowS = 0.1; h.FixedLatencyS = 0.05;
+                FakeMeter m;
+                h.AddApp("Browser.exe", 7, out m, 1.0, -8, 0.05, 0.1);
+                h.ProtectedPids.Add(7);
+                h.Run(60);
+                A.Eq(h.S.PreFaderApps.Count + h.S.FaderCheckedApps.Count, 0, "verdicts while protected");
+                h.ProtectedPids.Clear(); h.Run(60);
+                A.True(h.S.FaderCheckedApps.Contains("browser.exe"), "checked once adjusted");
+            });
+            Func<SessionWatcher, int> list = w => w.Refresh((ctl, sid, dev) => new SessionEntry { Pid = 5, Name = "g" }).Count;
+            Func<FEn, SessionWatcher> watch = en =>
+            {
+                var w = new SessionWatcher(0);
+                typeof(SessionWatcher).GetField("enumerator", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).SetValue(w, en);
+                return w;
+            };
+            T("sessions come back after a failed listing and an audio service restart", () =>
+            {
+                FEn once = new FEn(), restart = new FEn();
+                SessionWatcher a = watch(once), b = watch(restart);
+                A.Eq(list(a) + list(b), 2, "at first");
+                once.Mgr.Fail = true; a.Dirty = true; list(a); once.Mgr.Fail = false;
+                restart.Mgr.Fail = restart.Mgr.C.Fail = true; restart.Mgr = new FMgr();
+                list(b); list(b);
+                System.Threading.Thread.Sleep(3200);       // the next device refresh
+                A.Eq(list(a), 1, "one failure");
+                A.Eq(list(b), 1, "service restart");
             });
 
             int failed = 0;

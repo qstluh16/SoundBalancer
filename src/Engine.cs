@@ -40,6 +40,8 @@ namespace SoundBalancer
     {
         public IVolume Vol;
         public double Base;
+        public bool Muted;         // the user pulled the slider to 0: leave it there (Base keeps the volume from before)
+        public double Volume { get { return Muted ? 0.0 : Base; } }     // what to put back
         public string Name, Persistent;
         public int Pid;
     }
@@ -99,6 +101,8 @@ namespace SoundBalancer
         string triggerKey;
         double appsAt = -1e9;
         public HashSet<int> ProtectedPids = new HashSet<int>();
+        // per trigger process: its own family, and other apps that were started by it
+        readonly Dictionary<int, HashSet<int>> families = new Dictionary<int, HashSet<int>>(), strangers = new Dictionary<int, HashSet<int>>();
         string familyKey;
         double familyAt = -1e9;
         public Dictionary<int, KeyValuePair<string, ILevelSource>> SelfCaptures = new Dictionary<int, KeyValuePair<string, ILevelSource>>();
@@ -111,6 +115,7 @@ namespace SoundBalancer
         public double TriggerLevel = AppInfo.MeterFloorDb;
         public Dictionary<string, double> TriggerReadings = new Dictionary<string, double>();
         public double TriggerBoost, MasterBoost;
+        readonly Dictionary<string, Ring> boostGiven = new Dictionary<string, Ring>();   // per app: boost really applied (100 % is the end)
         public IMasterVolume Master;
         public double? MasterBaseDb, MasterLastDb;
         public List<SessionEntry> SessionCache = new List<SessionEntry>();
@@ -229,7 +234,7 @@ namespace SoundBalancer
             {
                 items.Add(new Dictionary<string, object> {
                     { "instance_id", kv.Key }, { "process_name", kv.Value.Name }, { "persistent_id", kv.Value.Persistent },
-                    { "volume", kv.Value.Base }, { "saved_at", now } });
+                    { "volume", kv.Value.Volume }, { "saved_at", now } });
             }
             if (Master != null && MasterLastDb.HasValue && MasterBaseDb.HasValue)
                 items.Add(new Dictionary<string, object> { { "master_device", Master.DeviceId }, { "master_db", MasterBaseDb.Value }, { "saved_at", now } });
@@ -408,8 +413,11 @@ namespace SoundBalancer
                 {
                     var matching = Apps.Where(a => string.Equals(a.Name, cfg.Name, StringComparison.OrdinalIgnoreCase)).ToList();
                     var selected = matching.FirstOrDefault(m => string.Equals(m.Title, cfg.Title, StringComparison.OrdinalIgnoreCase))
-                                   ?? matching.FirstOrDefault();
-                    if (selected != null && used.Add(selected.Pid)) desired.Add(new KeyValuePair<TriggerCfg, int>(cfg, selected.Pid));
+                                   ?? matching.FirstOrDefault(m => !used.Contains(m.Pid)) ?? matching.FirstOrDefault();
+                    int pid = selected != null ? selected.Pid : Processes.MainPid(cfg.Name);   // no window: closed to the tray
+                    if (pid == 0) continue;
+                    used.Add(pid);
+                    desired.Add(new KeyValuePair<TriggerCfg, int>(cfg, pid));     // two rows of one app share its capture
                 }
                 triggerDesired = desired;
             }
@@ -419,6 +427,8 @@ namespace SoundBalancer
         public virtual void SyncTriggerCaptures(double now)
         {
             var desired = DesiredTriggers(now);
+            RefreshProtectedPids(now);
+            desired = desired.SelectMany(WithoutStrangers).ToList();
             var desiredPids = new HashSet<int>(desired.Select(d => d.Value));
             foreach (int pid in Captures.Keys.ToList())
             {
@@ -460,18 +470,37 @@ namespace SoundBalancer
                 current.Add(new TriggerTarget(d.Key, pid, capture));
             }
             TriggerTargets = current;
-            RefreshProtectedPids(now);
+        }
+
+        /// <summary>A capture hears everything its process started. When another app runs below the trigger app (a browser
+        /// opened by a Discord link) and has sound of its own, listen to the trigger app's own sound processes instead,
+        /// or that app's sound would duck itself.</summary>
+        IEnumerable<KeyValuePair<TriggerCfg, int>> WithoutStrangers(KeyValuePair<TriggerCfg, int> trigger)
+        {
+            HashSet<int> family, others;
+            if (!strangers.TryGetValue(trigger.Value, out others) || !families.TryGetValue(trigger.Value, out family) ||
+                !SessionCache.Any(s => others.Contains(s.Pid))) return new[] { trigger };
+            return SessionCache.Where(s => family.Contains(s.Pid)).Select(s => s.Pid).Distinct()
+                               .Select(pid => new KeyValuePair<TriggerCfg, int>(trigger.Key, pid));
         }
 
         /// <summary>Trigger apps and their process family are never ducked. Re-walked only when they change.</summary>
         public virtual void RefreshProtectedPids(double now)
         {
-            var pids = TriggerTargets.Where(t => t.Pid != 0).Select(t => t.Pid).OrderBy(p => p).ToList();
-            string key = string.Join(",", pids);
+            var pids = triggerDesired.Select(d => d.Value).Distinct().OrderBy(p => p).ToList();
+            // (also when a new app starts playing: it may have been started by the trigger app)
+            string key = string.Join(",", pids) + ";" + string.Join(",", SessionCache.Select(s => s.Pid).Distinct().OrderBy(p => p));
             if (key == familyKey && now - familyAt < FamilyRefreshS) return;
             familyKey = key;
             familyAt = now;
-            ProtectedPids = pids.Count > 0 ? Processes.Family(pids) : new HashSet<int>();
+            families.Clear();
+            strangers.Clear();
+            ProtectedPids = new HashSet<int>();
+            foreach (int pid in pids)
+            {
+                families[pid] = Processes.Family(new[] { pid }, strangers[pid] = new HashSet<int>());
+                ProtectedPids.UnionWith(families[pid]);
+            }
         }
 
         public virtual void SyncSelfCaptures(HashSet<string> wantedNames)
@@ -523,7 +552,7 @@ namespace SoundBalancer
                 // The session vanished while lowered: the app closed, or its device was switched/unplugged.
                 var entry = OriginalVolumes[sid];
                 OriginalVolumes.Remove(sid);
-                double target = RestoreTarget(sid, entry.Base);
+                double target = RestoreTarget(sid, entry.Volume);
                 bool restored;
                 try { entry.Vol.Set((float)target); restored = true; }
                 catch { restored = false; }
@@ -639,7 +668,14 @@ namespace SoundBalancer
                 try { value = ReadLevel(t.Cap); }
                 catch { continue; }
                 if (t.Pid != 0 && value > AppInfo.MeterFloorDb + 0.5)
-                    value += MasterBoost - TriggerBoost;   // judge the trigger app's own level (undo our boosts)
+                {
+                    // judge the trigger app's own level (undo our boosts, as far as they are in what the meter shows)
+                    Ring given;
+                    value += MasterBoost;
+                    // (its sound may come from a helper process with another name)
+                    if (!boostGiven.TryGetValue(AppInfo.Fold(t.Cfg.Name), out given)) given = boostGiven.Values.FirstOrDefault();
+                    if (given != null) value -= Dsp.WindowedGain(given, now, LatencyS(), MeterWindowS);
+                }
                 string key = AppInfo.Fold(t.Cfg.Name);
                 double prev;
                 readings[key] = readings.TryGetValue(key, out prev) ? Math.Max(prev, value) : Math.Max(AppInfo.MeterFloorDb, value);
@@ -1050,6 +1086,10 @@ namespace SoundBalancer
             }
 
             double lag = LatencyS();
+            var protectedIds = new HashSet<string>(S.ProtectedAudioSessionIds);
+            // apps with a session we leave alone: their volume doesn't follow our record, so it proves nothing about them
+            var untouched = new HashSet<string>(SessionCache.Where(x => ProtectedPids.Contains(x.Pid) ||
+                (protectedIds.Contains(x.Ncf + "|" + x.Persistent) && !listed.ContainsKey(x.Ncf))).Select(x => x.Ncf));
             foreach (var kv in names)
             {
                 string ncf = kv.Key;
@@ -1112,8 +1152,8 @@ namespace SoundBalancer
                 }
                 st.Gr = Math.Min(AppInfo.MaxGrDb, st.ActiveGr);
                 // (not a trigger app: its own processes are never adjusted, so a wiggle would only exist on paper)
-                if (((activeAllowed && activeOn) || (agcAllowed && agcOn)) && !triggerNames.Contains(ncf)) ProbeStep(st, ncf, hasLevel, levelRaw, now, lag);
-                else st.ProbeDb = 0.0;
+                if (((activeAllowed && activeOn) || (agcAllowed && agcOn)) && !triggerNames.Contains(ncf) && !untouched.Contains(ncf)) ProbeStep(st, ncf, hasLevel, levelRaw, now, lag);
+                else { st.ProbeDb = 0.0; st.ProbePairAt = -1; }
                 // the wiggle stays out of the gain record: normalize and ducking must not react to it (they would move
                 // the volume in step with our pattern and blur the answer); it is only a ±1 dB flutter for them.
                 // The rest is the gain really applied to this app's sessions (a raised master is taken back off them).
@@ -1121,7 +1161,7 @@ namespace SoundBalancer
                 if (hasLevel)
                 {
                     TrackLatency(st, levelRaw, now);
-                    VoteFader(st, now);
+                    if (!untouched.Contains(ncf)) VoteFader(st, now);
                 }
             }
 
@@ -1129,10 +1169,10 @@ namespace SoundBalancer
             string masterId = Master != null ? Master.DeviceId : null;
             double masterCut = (!string.IsNullOrEmpty(masterId) && MasterBoost > 0) ? -MasterBoost : 0.0;
 
-            var protectedIds = new HashSet<string>(S.ProtectedAudioSessionIds);
             bool dirty = false;
             var headroom = new Dictionary<string, double>();
             var onMaster = new HashSet<string>();
+            var given = new Dictionary<string, double>();
             foreach (var sess in SessionCache)
             {
                 string ncf = sess.Ncf;
@@ -1167,6 +1207,12 @@ namespace SoundBalancer
                     activePart = st.ActiveGr;
                 }
                 double factor = gr >= AppInfo.MaxGrDb - 0.01 ? 0.0 : Math.Pow(10, (boost - gr + extra) / 20.0);
+                if (triggerFamily)
+                {
+                    double own = SessionBaseVolume(sess, now), other;
+                    double fits = own <= 0.001 ? 0.0 : Math.Max(0.0, Math.Min(TriggerBoost, -20.0 * Math.Log10(Math.Min(1.0, own)) - (boost - TriggerBoost)));
+                    given[ncf] = given.TryGetValue(ncf, out other) ? Math.Min(other, fits) : fits;
+                }
                 if (activePart > 0.05) activeTouched.Add(sess.Sid);
                 dirty |= SetSessionFactor(sess, factor, now);
                 if (st != null && agcOn)
@@ -1177,6 +1223,13 @@ namespace SoundBalancer
                     headroom[ncf] = headroom.TryGetValue(ncf, out prev) ? Math.Min(prev, room) : room;
                 }
             }
+            foreach (var kv in given)
+            {
+                Ring ring;
+                if (!boostGiven.TryGetValue(kv.Key, out ring)) boostGiven[kv.Key] = ring = new Ring(40);
+                ring.Push(now, kv.Value);
+            }
+            foreach (string gone in boostGiven.Keys.Where(k => !given.ContainsKey(k)).ToList()) boostGiven.Remove(gone);
             double minVolume = S.AgcMinVolume / 100.0;
             double floorDb = minVolume > 0.001 ? 20.0 * Math.Log10(minVolume) : -AppInfo.MaxGrDb;
             foreach (var kv in State)
@@ -1237,7 +1290,7 @@ namespace SoundBalancer
             if (Math.Abs(factor - 1.0) < 0.0005)
             {
                 if (entry == null) return false;     // nothing to undo (a restore glide may still be finishing)
-                double target = RestoreTarget(sid, entry.Base);
+                double target = RestoreTarget(sid, entry.Volume);
                 double cur;
                 try { cur = vol.Get(); } catch { cur = target; }
                 if (S.SmoothVolume && Math.Abs(cur - target) > 0.002)
@@ -1281,8 +1334,19 @@ namespace SoundBalancer
                 double last;
                 bool hasLast = lastSet.TryGetValue(sid, out last);
                 double prevFactor = lastFactor.TryGetValue(sid, out previousFactor) ? previousFactor : factor;
-                if (hasLast && Math.Abs(current - last) > 0.015 && prevFactor > 0.01)
+                if (entry.Muted && current <= 0.001) return false;
+                if (hasLast && current <= 0.001 && last > 0.015 && prevFactor > 0.01)
                 {
+                    // Pulled to 0. As a base that would be useless: normalize would then see endless room to raise the
+                    // app, and dividing by that gain when the slider comes back left a base of about 1 %.
+                    entry.Muted = true;
+                    Ramps.Remove(sid);
+                    lastSet[sid] = current;
+                    return true;
+                }
+                if (entry.Muted || (hasLast && Math.Abs(current - last) > 0.015 && prevFactor > 0.01))
+                {
+                    entry.Muted = false;
                     // The user moved the mixer slider while we were adjusting: adopt it as the new base.
                     entry.Base = Math.Min(1.0, current / prevFactor);
                     dirty = true;
@@ -1329,7 +1393,13 @@ namespace SoundBalancer
                 double value = ramp.Start + (ramp.Target - ramp.Start) * progress;
                 if (Math.Abs(value - ramp.Written) >= 0.0005 || progress >= 1.0)
                 {
-                    try { ramp.Vol.Set((float)value); ramp.Written = value; }
+                    try
+                    {
+                        // the user moved the slider mid-glide: theirs wins (the next tick adopts it)
+                        if (Math.Abs(ramp.Vol.Get() - ramp.Written) > 0.015) { Ramps.Remove(kv.Key); continue; }
+                        ramp.Vol.Set((float)value);
+                        ramp.Written = value;
+                    }
                     catch { Ramps.Remove(kv.Key); continue; }
                 }
                 if (lastSet.ContainsKey(kv.Key)) lastSet[kv.Key] = value;
@@ -1382,7 +1452,7 @@ namespace SoundBalancer
             foreach (var kv in OriginalVolumes.ToList())
             {
                 var e = kv.Value;
-                double target = toRestoreTarget ? RestoreTarget(kv.Key, e.Base) : e.Base;
+                double target = toRestoreTarget ? RestoreTarget(kv.Key, e.Volume) : e.Volume;
                 bool ok;
                 try { e.Vol.Set((float)target); ok = true; } catch { ok = false; }
                 if (!ok || live == null || !live.Contains(kv.Key))
@@ -1393,9 +1463,16 @@ namespace SoundBalancer
             }
         }
 
+        /// <summary>Glides back to the user's volume are no longer in OriginalVolumes: finish them instead of stopping halfway.</summary>
+        void FinishGlides()
+        {
+            foreach (var r in Ramps.Values.Where(r => r.Restore)) { try { r.Vol.Set((float)r.Target); } catch { } }
+            Ramps.Clear();
+        }
+
         public void Restore()
         {
-            Ramps.Clear();
+            FinishGlides();
             ReleaseMaster();
             PutBackAll(false);
             OriginalVolumes.Clear();
@@ -1408,7 +1485,7 @@ namespace SoundBalancer
 
         public void FinishRestore()
         {
-            Ramps.Clear();
+            FinishGlides();
             ReleaseMaster();
             TriggerBoost = 0.0;
             PutBackAll(true);
