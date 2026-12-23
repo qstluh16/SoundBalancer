@@ -72,7 +72,7 @@ namespace SoundBalancer
             int w = Math.Min(Theme.Px(1120), area.Width - 40), h = Math.Min(Theme.Px(720), area.Height - 80);
             StartPosition = FormStartPosition.Manual;
             SetBounds(area.Left + (area.Width - w) / 2, area.Top + Math.Max(0, (area.Height - h) / 2 - 20), w, h);
-            MinimumSize = new Size(Theme.Px(820), Theme.Px(480));
+            MinimumSize = new Size(Math.Min(Theme.Px(820), w), Math.Min(Theme.Px(480), h));   // a small screen with large scaling: never bigger than it
             DoubleBuffered = true;
 
             E.Form = this;
