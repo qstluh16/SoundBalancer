@@ -522,7 +522,7 @@ namespace SoundBalancer
                 }
                 else
                 {
-                    own = own ?? new HashSet<string>(Listed(tab == 0).Select(t => t.Name).Concat(S.ExcludedProcessNames).Concat(S.TriggerApps.Select(t => t.Name)).Select(AppInfo.Fold));
+                    own = own ?? new HashSet<string>(Listed(tab == 0).Select(t => t.Name).Concat(S.ExcludedProcessNames).Concat(S.TriggerApps.Where(t => tab == 0).Select(t => t.Name)).Select(AppInfo.Fold));
                     var others = E.State.Where(p => !own.Contains(p.Key) && p.Value.Input > Quiet).Select(p => p.Value).OrderByDescending(s => s.Input).ToList();
                     if (tab == 0) ShowDuck(row, others.FirstOrDefault(), others.Count > 0 ? Show(others[0].Name) + " " : "");
                     else ShowNormDefault(row, others);

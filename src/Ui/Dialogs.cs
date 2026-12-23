@@ -107,7 +107,7 @@ namespace SoundBalancer
                 throw new InvalidOperationException(holder.Name + " 이(가) 지금 소리를 내고 있지 않습니다.\n" +
                                                     "앱을 켜고 소리가 한 번 나게 한 뒤 다시 눌러 주세요.");
             ILevelSource running;
-            if (E.Running && E.Captures.TryGetValue(pid, out running)) return () => E.ReadLevel(running);
+            if (E.Running && E.Captures.TryGetValue(pid, out running)) return () => E.ReadTriggerLevel(running, holder.Name, Clock.Now);
             if (!E.Running) E.ScanSessions();       // learn our own mixer volume so readings can be corrected
             var t = E.MakeCapture(pid);
             temp = t;

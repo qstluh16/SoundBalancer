@@ -115,7 +115,7 @@ namespace SoundBalancer
         public double TriggerLevel = AppInfo.MeterFloorDb;
         public Dictionary<string, double> TriggerReadings = new Dictionary<string, double>();
         public double TriggerBoost, MasterBoost;
-        readonly Dictionary<string, Ring> boostGiven = new Dictionary<string, Ring>();   // per app: boost really applied (100 % is the end)
+        readonly Dictionary<string, Ring> boostGiven = new Dictionary<string, Ring>();   // per trigger app: normalize + boost really applied (100 % is the end)
         public IMasterVolume Master;
         public double? MasterBaseDb, MasterLastDb;
         public List<SessionEntry> SessionCache = new List<SessionEntry>();
@@ -599,7 +599,7 @@ namespace SoundBalancer
             if (AppInfo.SystemProcesses.Contains(ncf) || AppInfo.IsSelfApp(ncf)) return null;
             TargetCfg row;
             listed.TryGetValue(ncf, out row);
-            TargetCfg other = excluded.Contains(ncf) || triggerNames.Contains(ncf) ? null : S.DefaultTarget;
+            TargetCfg other = excluded.Contains(ncf) ? null : S.DefaultTarget;
             TargetCfg duck = row != null && row.InDuck ? row : other, norm = row != null && row.InAgc ? row : other;
             bool active = S.ActiveEnabled && duck != null && duck.ActiveOn && !triggerNames.Contains(ncf);
             bool agc = S.AgcEnabled && norm != null && norm.AgcOn;
@@ -655,6 +655,19 @@ namespace SoundBalancer
             if (TriggerReadings.Count > 0) TriggerReadings = new Dictionary<string, double>();   // the window would keep showing the last one
         }
 
+        /// <summary>A trigger app's own level: our gains (normalize, boost) are taken off, as far as they are in what
+        /// the meter shows, so its threshold means the same whatever normalize does to it.</summary>
+        public double ReadTriggerLevel(ILevelSource capture, string name, double now)
+        {
+            double value = ReadLevel(capture);
+            if (value <= AppInfo.MeterFloorDb + 0.5) return value;
+            Ring given;
+            value += MasterBoost;
+            // (its sound may come from a helper process with another name)
+            if (!boostGiven.TryGetValue(AppInfo.Fold(name), out given)) given = boostGiven.Values.FirstOrDefault();
+            return given == null ? value : value - Dsp.WindowedGain(given, now, LatencyS(), MeterWindowS);
+        }
+
         /// <summary>Ducking trigger: on while any trigger app is above its own threshold (short sounds ignored,
         /// held for RestoreHoldMs after everything dropped below).</summary>
         void UpdateGate(double now, out bool latched, out bool holding)
@@ -665,17 +678,8 @@ namespace SoundBalancer
             foreach (var t in TriggerTargets)
             {
                 double value;
-                try { value = ReadLevel(t.Cap); }
+                try { value = t.Pid != 0 ? ReadTriggerLevel(t.Cap, t.Cfg.Name, now) : ReadLevel(t.Cap); }
                 catch { continue; }
-                if (t.Pid != 0 && value > AppInfo.MeterFloorDb + 0.5)
-                {
-                    // judge the trigger app's own level (undo our boosts, as far as they are in what the meter shows)
-                    Ring given;
-                    value += MasterBoost;
-                    // (its sound may come from a helper process with another name)
-                    if (!boostGiven.TryGetValue(AppInfo.Fold(t.Cfg.Name), out given)) given = boostGiven.Values.FirstOrDefault();
-                    if (given != null) value -= Dsp.WindowedGain(given, now, LatencyS(), MeterWindowS);
-                }
                 string key = AppInfo.Fold(t.Cfg.Name);
                 double prev;
                 readings[key] = readings.TryGetValue(key, out prev) ? Math.Max(prev, value) : Math.Max(AppInfo.MeterFloorDb, value);
@@ -1216,7 +1220,7 @@ namespace SoundBalancer
                 if (triggerFamily)
                 {
                     double own = SessionBaseVolume(sess, now), other;
-                    double fits = own <= 0.001 ? 0.0 : Math.Max(0.0, Math.Min(TriggerBoost, -20.0 * Math.Log10(Math.Min(1.0, own)) - (boost - TriggerBoost)));
+                    double fits = own <= 0.001 ? 0.0 : Math.Min(boost, -20.0 * Math.Log10(Math.Min(1.0, own)) - extra);
                     given[ncf] = given.TryGetValue(ncf, out other) ? Math.Min(other, fits) : fits;
                 }
                 if (activePart > 0.05) activeTouched.Add(sess.Sid);

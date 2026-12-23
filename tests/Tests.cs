@@ -932,6 +932,29 @@ namespace SoundBalancer.Tests
                 A.Places(spotify.V, 1.0, 2);
             });
 
+            T("trigger app follows normalize's default target, is never ducked, and its threshold ignores normalize", () =>
+            {
+                foreach (double target in new[] { -45.0, -20.0 })     // turned down below its threshold / raised above it
+                foreach (bool on in new[] { true, false })
+                {
+                    var h = new Harness(s => { s.ActiveEnabled = true; s.AgcEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; s.AgcMinVolume = 1; s.RestoreHoldMs = 0; });
+                    h.S.DefaultTarget.AgcOn = true; h.S.DefaultTarget.AgcTarget = target;
+                    h.S.DefaultTarget.ActiveOn = true; h.S.DefaultTarget.ActivePercent = 25;
+                    double source = target < -36 ? -24 : -34;           // at half volume: -30 (over -36) / -40 (under)
+                    var cfg = new TriggerCfg { Name = "Discord.exe", Threshold = -36.0, On = on };
+                    h.S.TriggerApps = new List<TriggerCfg> { cfg };
+                    FakeMeter m;
+                    var vol = h.AddApp("Discord.exe", 1, out m, volume: 0.5, sourceDb: source);
+                    if (on) { h.Triggers = new List<TriggerTarget> { new TriggerTarget(cfg, 1, m) }; h.ProtectedPids = new HashSet<int> { 1 }; }
+                    h.Run(20);
+                    A.Near(source + Db(vol.V), Math.Min(source, target), 1.0, "normalized, target " + target);
+                    A.Near(h.St("discord.exe").Gr, 0.0, 0.01, "never ducked");
+                    if (!on) continue;
+                    A.Near(h.TriggerReadings["discord.exe"], source + Db(0.5), 0.5, "own level");
+                    A.Eq(h.GateOn, target < -36, "gate judges own level");
+                }
+            });
+
             // ── normalize ──
             Func<Action<Settings>, Harness> agc = extra =>
             {
