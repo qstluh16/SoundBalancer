@@ -600,9 +600,7 @@ namespace SoundBalancer
     /// <summary>On/off control drawn as a switch (green track, white knob). Same API as a check box.</summary>
     class Check : Control, IMeasurable
     {
-        bool isChecked, hidden;
-        /// <summary>Keeps its place but is not drawn (an app row's switch, until the pointer is over the row).</summary>
-        public bool Unseen { get { return hidden; } set { if (value != hidden) { hidden = value; Invalidate(); } } }
+        bool isChecked;
         public event Action Changed;
         readonly int box;
 
@@ -637,7 +635,6 @@ namespace SoundBalancer
             var g = e.Graphics;
             g.Clear(Parent != null ? Parent.BackColor : Theme.Surface);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            if (hidden) return;
             var r = new Rectangle(0, (Height - box) / 2, SwitchW - 1, box - 1);
             Color track = isChecked ? Theme.Level : Theme.Faint;
             if (!Enabled) track = Color.FromArgb(110, track);

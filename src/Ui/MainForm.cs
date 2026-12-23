@@ -181,13 +181,12 @@ namespace SoundBalancer
                 foreach (var t in S.TriggerApps.Where(t => t.Name != AppInfo.MicName)) TriggerRow(t);
                 TriggerRow(S.TriggerApps.FirstOrDefault(t => t.Name == AppInfo.MicName) ??
                            new TriggerCfg { Name = AppInfo.MicName, Threshold = AppInfo.DefaultMicThreshold, On = false });
+                page.Add(new Panel { Height = Theme.Px(3), BackColor = Theme.Level }, Ui.P(12, 0, 12, 0));     // sets the two lists apart
                 Heading(S.ActiveStyle == "comp" ? "이 앱의 큰 소리를 줄이기" : "이 앱의 소리를 줄이기", () => AddTargets(true));
             }
             else Heading("앱마다 이 크기에 맞추기", () => AddTargets(false));
             foreach (var t in Listed(duck)) TargetRow(t, duck);
             TargetRow(S.DefaultTarget, duck);
-            page.Add(Ui.Wrap(S.MeasureMode == "rms" ? "지금 dB 숫자는 RMS 기준입니다. LUFS로 바꾸려면 자세한 설정에서 고릅니다."
-                                                    : "지금 숫자는 LUFS(귀로 느끼는 크기) 기준입니다. RMS로 바꾸려면 자세한 설정에서 고릅니다.", null, null, 10), Ui.P(12, 12, 12, 0));
             BuildDetails(duck);
             page.ResumeLayout(false);
             UpdateMeters();
@@ -209,7 +208,7 @@ namespace SoundBalancer
         static string Show(string exe) { return exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? exe.Substring(0, exe.Length - 4) : exe; }
 
         /// <summary>The top line of a row and its bar; the caller adds the line below. on null: no switch.</summary>
-        Row NewRow(string app, string name, string extra, Color bg, bool isDefault, bool? on, bool hideSwitch, Action<bool> switched, Action remove,
+        Row NewRow(string app, string name, string extra, Color bg, bool isDefault, bool? on, Action<bool> switched, Action remove,
                    double? handle, Action<double> moved, out VBox item, out HBox line)
         {
             item = body.Content.Add(new VBox(bg) { BorderColor = isDefault ? bg : Theme.Line, BorderBottomOnly = !isDefault, Padding = isDefault ? Ui.P(12, 10, 12, 12) : Ui.P(0, 10, 0, 11) },
@@ -223,7 +222,6 @@ namespace SoundBalancer
             {
                 var sw = top.Right(new Check("", on.Value) { AccessibleName = name + " 사용" }, Ui.P(9, 0, 0, 0));
                 sw.Changed += () => { switched(sw.Checked); SaveSettings(); E.NextScan = 0; Rebuild(); };
-                if (hideSwitch && on.Value) ShowOnHover(item, sw);
             }
             row.Readout = top.Right(new Txt("", Theme.F(10.5f), Theme.Muted, bg), Ui.P(8, 0, 0, 0));
             if (extra != null) top.Fill(new Txt("  " + extra, Theme.F(9), Theme.Muted, bg));
@@ -232,24 +230,6 @@ namespace SoundBalancer
             row.Bar.Enabled = line.Enabled = on != false;
             rows.Add(row);
             return row;
-        }
-
-        /// <summary>The switch of a registered app only shows while the pointer is over its row (or when it is off).</summary>
-        static void ShowOnHover(Control item, Check sw)
-        {
-            sw.Unseen = true;
-            var watch = new Timer { Interval = 150 };
-            watch.Tick += (s, e) =>
-            {
-                if (!item.IsDisposed && item.Visible && item.RectangleToScreen(item.ClientRectangle).Contains(Cursor.Position)) return;
-                watch.Stop();
-                sw.Unseen = true;
-            };
-            item.Disposed += (s, e) => watch.Dispose();
-            EventHandler enter = (s, e) => { sw.Unseen = false; watch.Start(); };
-            Action<Control> hook = null;
-            hook = c => { c.MouseEnter += enter; c.ControlAdded += (s, e) => hook(e.Control); foreach (Control k in c.Controls) hook(k); };
-            hook(item);
         }
 
         void TriggerRow(TriggerCfg t)
@@ -262,7 +242,7 @@ namespace SoundBalancer
             Txt value = null;
             Action<bool> micSwitch = on => { t.On = on; if (!S.TriggerApps.Contains(t)) S.TriggerApps.Add(t); };
             Action drop = () => { S.TriggerApps.Remove(t); SaveSettings(); E.NextScan = 0; Rebuild(); };
-            var row = NewRow(t.Name, mic ? "내 마이크" : Show(t.Name), twice && t.Title != "" ? t.Title : null, Theme.Surface, false, mic ? (bool?)t.On : null, false, micSwitch,
+            var row = NewRow(t.Name, mic ? "내 마이크" : Show(t.Name), twice && t.Title != "" ? t.Title : null, Theme.Surface, false, mic ? (bool?)t.On : null, micSwitch,
                              mic ? null : drop, t.Threshold, v => { t.Threshold = v; value.Set(Level(v, unit), Theme.Ink); ScheduleSave(); }, out item, out line);
             row.Trigger = t;
             row.Ncf = AppInfo.Fold(t.Name);
@@ -287,7 +267,7 @@ namespace SoundBalancer
             };
             Action drop = () => { Config.RemoveTarget(S, t, duck); SaveSettings(); E.NextScan = 0; Rebuild(); };
             double? handle = !duck ? t.AgcTarget : comp ? t.ActiveThreshold : (double?)null;
-            var row = NewRow(isDefault ? null : t.Name, name, null, bg, isDefault, duck ? t.ActiveOn : t.AgcOn, !isDefault, on => { if (duck) t.ActiveOn = on; else t.AgcOn = on; },
+            var row = NewRow(isDefault ? null : t.Name, name, null, bg, isDefault, duck ? t.ActiveOn : t.AgcOn, on => { if (duck) t.ActiveOn = on; else t.AgcOn = on; },
                              isDefault ? null : drop, handle, handle.HasValue ? moved : null, out item, out line);
             row.Target = t;
             row.Ncf = isDefault ? null : AppInfo.Fold(t.Name);
