@@ -32,7 +32,7 @@ namespace SoundBalancer
 
             a("h1", "3. 화면 보는 법");
             a("li", "막대 — 초록 부분이 지금 들리는 크기, 빗금 부분이 줄이거나 키운 양입니다. 오른쪽으로 갈수록 큰 소리입니다.");
-            a("li", "검은 손잡이 — 작동 기준이나 목표 크기입니다. 끌어서 바꾸고, 한 번 누른 뒤 화살표 키로 1씩 옮길 수도 있습니다. " +
+            a("li", "세로 손잡이 — 작동 기준이나 목표 크기입니다. 끌어서 바꾸고, 한 번 누른 뒤 화살표 키로 1씩 옮길 수도 있습니다. " +
                     "바꾸면 바로 적용되고 저장됩니다.");
             a("li", "× — 그 탭의 목록에서만 앱을 뺍니다. 뺀 앱은 그 탭의 '그 밖의 모든 앱' 값을 따르고, 다른 탭에는 그대로 남습니다.");
             a("li", "앱 줄의 스위치 — 끄면 그 기능이 그 앱을 아예 건드리지 않습니다.");
@@ -70,7 +70,7 @@ namespace SoundBalancer
             a("li", "동작 — 커지는 소리는 0.3초쯤이면 알아채고 빨리 줄이고, 작아지면 천천히 키웁니다. 갑자기 큰 소리의 첫머리는 잠깐 들릴 수 있습니다.");
             a("li", "함께 켜면 — 먼저 크기를 맞춘 다음, 말할 때 거기서 더 줄입니다. 줄어 있는 동안은 크기를 새로 판단하지 않습니다.");
             a("h2", "자세한 설정");
-            a("li", "큰 소리 뒤에 다시 키우는 속도 — Windows의 복귀 시간과 같은 2~7 단계입니다(기본 4). 2는 빨리, 7은 천천히 키웁니다.");
+            a("li", "큰 소리 뒤에 다시 키우는 속도 — 작아진 소리를 4 dB쯤 다시 키우는 데 걸리는 시간입니다(기본 1500 ms). 짧으면 빨리, 길면 천천히 키웁니다. 0은 바로 키워서 소리가 출렁일 수 있습니다.");
             a("li", "이보다 작으면 쉬는 중으로 보기 — 이보다 작은 소리에는 볼륨을 키우지 않아서 대화 사이의 잡음이 커지지 않습니다.");
             a("li", "볼륨을 이 아래로 내리지 않기 — 앱 볼륨을 이 값 ~ 100% 사이에서 정합니다.");
             a("li", "100% 넘게 키우기 — 100%에서도 목표보다 작은 앱이 있으면 Windows 전체 볼륨을 올리고 나머지 앱을 그만큼 내립니다. " +
@@ -84,6 +84,7 @@ namespace SoundBalancer
                     "±1 dB쯤 흔들어 그런 앱인지 알아내 기억하는데(1~몇 분), 그동안 그 앱을 0까지 내리지 않게 지켜 줍니다. " +
                     "대신 −5보다 큰 앱은 −5인 것처럼 덜 줄어듭니다.");
             a("li", "볼륨을 바꾸고 측정에 나타나기까지 — PC마다 다른 지연 시간을 쓰는 동안 스스로 재서 맞춥니다. 이상하면 [다시 재기]를 누르세요.");
+            a("li", "다크 모드 — 창을 어두운 색으로 바꿉니다. 누르면 바로 바뀝니다.");
             a("li", "자동으로 실행 — 컴퓨터를 켜면 자동으로 실행되고 시작합니다. 마지막으로 연 버전이 %LOCALAPPDATA%\\SoundBalancer 폴더에 " +
                     "복사되어 실행되므로, 내려받은 파일을 옮기거나 지워도 유지됩니다.");
             a("li", "트레이에서 계속 실행 — 창을 닫으면 작업 표시줄 오른쪽 트레이로 숨습니다. 트레이 아이콘 메뉴에서 다시 열거나 완전히 종료합니다.");
@@ -100,7 +101,7 @@ namespace SoundBalancer
             a("h2", "소리 크기 맞추기가 소리를 키우지 않아요");
             a("p", "볼륨 100%에서도 목표보다 작은 앱은 더 키울 수 없습니다. '100% 넘게 키우기'를 켜거나 목표를 낮추세요.");
             a("h2", "조용한 장면에서 소리가 너무 커져요 / 강약이 사라져요");
-            a("p", "'큰 소리 뒤에 다시 키우는 속도'를 5~7로 올려 보세요.");
+            a("p", "'큰 소리 뒤에 다시 키우는 속도'를 3000~12000 ms로 늘려 보세요.");
             a("h2", "볼륨 믹서에서 '사운드 밸런서' 볼륨을 낮춰도 되나요?");
             a("p", "됩니다. 이 프로그램은 소리를 내지 않지만, 그 볼륨이 낮으면 측정값도 함께 작아지는 Windows 특성이 있어 " +
                    "자동으로 보정합니다. 다만 음소거하면 아무것도 잴 수 없습니다.");
@@ -146,12 +147,13 @@ namespace SoundBalancer
             footer.Resize += (s, e) => footer.DoLayout();
 
             var holder = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Surface, Padding = Ui.P(22, 16, 8, 8) };
-            var text = new RichTextBox
+            var text = Theme.Native(new RichTextBox
             {
-                Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = Theme.Surface, ForeColor = Theme.Ink,
+                Dock = DockStyle.Fill, BorderStyle = BorderStyle.None,
                 ReadOnly = true, Font = Theme.F(10), ScrollBars = RichTextBoxScrollBars.Vertical, Cursor = Cursors.Arrow,
                 DetectUrls = false, ShortcutsEnabled = true,
-            };
+            });
+            text.BackColor = Theme.Surface;
             holder.Controls.Add(text);
             Controls.Add(holder);
             Controls.Add(footer);
@@ -159,6 +161,8 @@ namespace SoundBalancer
             text.SelectionStart = 0;
             text.ScrollToCaret();
         }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.Frame(this); }
 
         static void Fill(RichTextBox box, string unit)
         {

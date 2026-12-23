@@ -31,6 +31,8 @@ namespace SoundBalancer
             Controls.Add(Buttons);
         }
 
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.Frame(this); }
+
         /// <summary>A control (a list) that takes the space left between the body and the buttons.</summary>
         public void SetFill(Control c, Padding margin)
         {
@@ -272,11 +274,11 @@ namespace SoundBalancer
             dialog.Body.Padding = Ui.P(16, 14, 16, 8);
             dialog.Body.Add(Ui.Wrap(hint, null, Theme.Ink, 10));
             dialog.Buttons.Padding = Ui.P(16, 12, 16, 12);
-            listing = new ListBox
+            listing = Theme.Native(new ListBox
             {
                 SelectionMode = SelectionMode.MultiExtended, Font = Theme.F(10), BorderStyle = BorderStyle.FixedSingle,
                 HorizontalScrollbar = true, IntegralHeight = false,
-            };
+            });
             dialog.SetFill(listing, Ui.P(16, 0, 16, 0));
             return dialog;
         }
@@ -393,7 +395,7 @@ namespace SoundBalancer
                 if (typed != null)
                 {
                     picker.Buttons.Left(Ui.Label("목록에 없으면"), Ui.P(0, 0, 6, 0));
-                    box = picker.Buttons.Left(new TextBox { Font = Theme.F(10), Width = Theme.Px(170), BorderStyle = BorderStyle.FixedSingle, AccessibleName = "실행 파일 이름" });
+                    box = picker.Buttons.Left(Theme.Native(new TextBox { Font = Theme.F(10), Width = Theme.Px(170), BorderStyle = BorderStyle.FixedSingle, AccessibleName = "실행 파일 이름" }));
                     picker.Buttons.Left(Ui.Label("예: Spotify.exe", 9, Theme.Faint), Ui.P(6, 0, 0, 0));
                 }
                 picker.Buttons.Right(new FlatButton("추가", () =>

@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.4.4";
+        public const string Version = "1.5.0";
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
@@ -32,7 +32,7 @@ namespace SoundBalancer
         public const double DefaultTriggerThreshold = -40.0;
         public const double DefaultMicThreshold = -45.0;
         public const double MeterFloorDb = -60.0;
-        public const int MinRelease = 2, MaxRelease = 7, DefaultRelease = 4;   // normalize release time (Windows' 2…7 scale)
+        public const int MinReleaseMs = 0, MaxReleaseMs = 15000, DefaultReleaseMs = 1500;   // normalize release time
         public static readonly int OwnPid = System.Diagnostics.Process.GetCurrentProcess().Id;
         // Any copy of this program (old or new build, Python or C#) counts as "this program".
         public static readonly string[] SelfNamePrefixes = { "오디오 더킹", "사운드 밸런서", "audio_ducker", "soundbalancer", "sound_balancer" };
@@ -123,13 +123,14 @@ namespace SoundBalancer
         public int AgcMasterBoostMaxDb = 20;
         public int DuckKneeDb = 6;
         public string MeasureMode = "lufs";
+        public bool DarkMode = false;
         public bool SmoothVolume = true;
         public int LatencyMs = 0, LatencySamples = 0;
         public List<string> PreFaderApps = new List<string>();   // apps whose sound is measured before their volume (learned)
         public List<string> FaderCheckedApps = new List<string>(); // apps checked by the volume wiggle and found to follow their volume
         public bool LoudnessCap = true;                           // ignore corrected readings louder than any app plays
         public bool AgcEnabled = false;
-        public int AgcRelease = AppInfo.DefaultRelease;   // normalize: Windows-style release time 2 (short) … 7 (long)
+        public int AgcReleaseMs = AppInfo.DefaultReleaseMs;   // normalize: time to raise a quieter app by about 4 dB
         public int AgcMinVolume = 5;
         public double AgcGateDb = -50.0;
         public bool ActiveEnabled = true;
@@ -163,7 +164,7 @@ namespace SoundBalancer
             "protected_audio_session_ids", "trigger_apps", "duck_fade_ms", "restore_fade_ms", "short_sound_ignore_ms",
             "restore_hold_ms", "restore_mode", "restore_volume", "duck_attack_curve", "duck_release_curve",
             "duck_trigger_boost_db", "agc_master_boost", "agc_master_boost_max_db", "duck_knee_db", "measure_mode",
-            "smooth_volume", "latency_ms", "latency_samples", "agc_enabled", "agc_release", "agc_min_volume",
+            "dark_mode", "smooth_volume", "latency_ms", "latency_samples", "agc_enabled", "agc_release", "agc_release_ms", "agc_min_volume",
             "agc_gate_db", "active_enabled", "active_style", "target_apps", "default_target",
             "active_attack_ms", "active_release_ms", "prefader_apps", "fader_checked_apps", "loudness_cap" };
         static readonly string[] LegacyKeys = { "duck_percent", "threshold_dbfs", "control_mode", "comp_source", "comp_apps",
@@ -336,7 +337,9 @@ namespace SoundBalancer
             if (AppInfo.Curves.Contains(rc)) s.DuckReleaseCurve = rc;
             if (Has("duck_trigger_boost_db")) s.DuckTriggerBoostDb = ClampI(V("duck_trigger_boost_db"), 0, 12, 0);
             if (Has("agc_master_boost_max_db")) s.AgcMasterBoostMaxDb = ClampI(V("agc_master_boost_max_db"), 0, 40, 20);
-            if (Has("agc_release")) s.AgcRelease = ClampI(V("agc_release"), AppInfo.MinRelease, AppInfo.MaxRelease, AppInfo.DefaultRelease);
+            if (Has("agc_release_ms")) s.AgcReleaseMs = ClampI(V("agc_release_ms"), AppInfo.MinReleaseMs, AppInfo.MaxReleaseMs, AppInfo.DefaultReleaseMs);
+            // up to 1.4.4: Windows' scale 2 (375 ms) … 7 (12000 ms), each step twice as long
+            else if (Has("agc_release")) s.AgcReleaseMs = 375 << (ClampI(V("agc_release"), 2, 7, 4) - 2);
             if (Has("agc_min_volume")) s.AgcMinVolume = ClampI(V("agc_min_volume"), 0, 100, 5);
             if (Has("agc_gate_db")) s.AgcGateDb = ClampD(V("agc_gate_db"), -60, -20, -50.0);
             if (Has("active_attack_ms")) s.ActiveAttackMs = ClampI(V("active_attack_ms"), 0, 2000, 30);
@@ -345,6 +348,7 @@ namespace SoundBalancer
             s.BackgroundEnabled = IntBool(V("background_enabled"), false);
             s.ActiveEnabled = IntBool(V("active_enabled"), true);
             s.AgcEnabled = IntBool(V("agc_enabled"), false);
+            s.DarkMode = IntBool(V("dark_mode"), false);
             s.SmoothVolume = IntBool(V("smooth_volume"), true);
             s.LoudnessCap = IntBool(V("loudness_cap"), true);
             s.AgcMasterBoost = IntBool(V("agc_master_boost"), false);
@@ -394,7 +398,7 @@ namespace SoundBalancer
             s.DefaultTarget.Name = null;
             // 5.0 replaced auto level (off for unlisted apps by default) with one-switch normalize, which covers every
             // app: settings from before (no release time saved yet) start with it on for the default row
-            if (!Has("agc_release")) s.DefaultTarget.AgcOn = true;
+            if (!Has("agc_release") && !Has("agc_release_ms")) s.DefaultTarget.AgcOn = true;
             var seen = new HashSet<string>();
             foreach (var item in targets)
             {
@@ -527,12 +531,13 @@ namespace SoundBalancer
                 I("agc_master_boost_max_db", s.AgcMasterBoostMaxDb);
                 I("duck_knee_db", s.DuckKneeDb);
                 S("measure_mode", s.MeasureMode);
+                B("dark_mode", s.DarkMode);
                 B("smooth_volume", s.SmoothVolume);
                 B("loudness_cap", s.LoudnessCap);
                 I("latency_ms", s.LatencyMs);
                 I("latency_samples", s.LatencySamples);
                 B("agc_enabled", s.AgcEnabled);
-                I("agc_release", s.AgcRelease);
+                I("agc_release_ms", s.AgcReleaseMs);     // (agc_release is left as it was, for an older build)
                 I("agc_min_volume", s.AgcMinVolume);
                 S("agc_gate_db", Py(s.AgcGateDb));
                 B("active_enabled", s.ActiveEnabled);

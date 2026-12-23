@@ -12,13 +12,57 @@ namespace SoundBalancer
 {
     static class Theme
     {
-        public static readonly Color Bg = H("#F1F4F2"), Surface = H("#FFFFFF"), Border = H("#DBE2DE"), Line = H("#E3E9E5");
-        public static readonly Color Ink = H("#14201A"), Muted = H("#46534C"), Faint = H("#87938C"), Disabled = H("#A9B3AD");
-        public static readonly Color Accent = H("#0E7A41"), AccentHover = H("#0B6335"), AccentSoft = H("#EAF6EF"), AccentSoftHover = H("#D5ECDF");
-        public static readonly Color Level = H("#12924F"), CutDark = H("#8FD0AB"), CutLight = H("#C9EAD6");   // sound left, sound taken off
-        public static readonly Color Danger = H("#A3241A"), Warn = H("#9A5B00");
-        public static readonly Color Track = H("#E1E7E4"), WarnSoft = H("#FFF4E5");
-        public static readonly Color Fill = H("#E8ECEA"), FillHover = H("#D9DFDC");
+        public static Color Bg, Surface, Border, Line, Ink, Muted, Faint, Disabled;
+        public static Color Accent, AccentHover, AccentSoft, AccentSoftHover, OnAccent;      // OnAccent: text on an accent fill
+        public static Color Level, CutDark, CutLight;      // sound left, and the sound taken off
+        public static Color Danger, Warn, Track, WarnSoft, Fill, FillHover, RemoveHover, Field, FieldOff;     // Field: boxes to type or choose in
+        public static bool Dark { get; private set; }
+
+        static Theme() { SetDark(false); }
+
+        /// <summary>Controls take their colours when they are built: build the window anew after this.</summary>
+        public static void SetDark(bool dark)
+        {
+            Dark = dark;
+            Func<string, string, Color> c = (light, night) => H(dark ? night : light);
+            Bg = c("#F1F4F2", "#161A18"); Surface = c("#FFFFFF", "#1E2321"); Border = c("#DBE2DE", "#363E39"); Line = c("#E3E9E5", "#2D3430");
+            Ink = c("#14201A", "#E6ECE8"); Muted = c("#46534C", "#A9B5AE"); Faint = c("#87938C", "#7C8881"); Disabled = c("#A9B3AD", "#616C65");
+            Accent = c("#0E7A41", "#4CC98A"); AccentHover = c("#0B6335", "#6AD7A0"); AccentSoft = c("#EAF6EF", "#1C3327"); AccentSoftHover = c("#D5ECDF", "#264635");
+            OnAccent = c("#FFFFFF", "#0B1F14");
+            Level = c("#12924F", "#2FB372"); CutDark = c("#8FD0AB", "#47866A"); CutLight = c("#C9EAD6", "#294D3B");
+            Danger = c("#A3241A", "#FF8F84"); Warn = c("#9A5B00", "#F0B35A");
+            Track = c("#E1E7E4", "#39413D"); WarnSoft = c("#FFF4E5", "#3A2E17");
+            Fill = c("#E8ECEA", "#2D3430"); FillHover = c("#D9DFDC", "#3B443F"); RemoveHover = c("#FBE3E0", "#4C2723");
+            Field = c("#FFFFFF", "#272D2A"); FieldOff = c("#F2F4F7", "#222725");
+        }
+
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attribute, ref int value, int size);
+        [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string ids);
+
+        /// <summary>Title bar in the same colours (Windows 10 2004 and later; older ones keep theirs).</summary>
+        public static void Frame(Form f)
+        {
+            int on = Dark ? 1 : 0;
+            try { DwmSetWindowAttribute(f.Handle, 20, ref on, 4); } catch { }
+        }
+
+        /// <summary>A Windows list or text box: our colours, and Windows' dark scroll bar.</summary>
+        public static T Native<T>(T c) where T : Control
+        {
+            c.BackColor = Field;
+            c.ForeColor = Ink;
+            if (Dark) c.HandleCreated += (s, e) => { try { SetWindowTheme(c.Handle, "DarkMode_Explorer", null); } catch { } };
+            return c;
+        }
+
+        /// <summary>The small arrow of a number or choice box (Windows only draws light ones).</summary>
+        public static void Arrow(Graphics g, Rectangle r, bool up, bool enabled)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int w = Px(3.5), h = up ? -Px(2) : Px(2), x = r.X + r.Width / 2, y = r.Y + r.Height / 2;
+            using (var pen = new Pen(enabled ? Muted : Disabled, Math.Max(1.5f, Px(1.5)))) g.DrawLines(pen, new[] { new Point(x - w, y - h), new Point(x, y + h), new Point(x + w, y - h) });
+        }
+
         public const int CardRadius = 8;
         public const string FontName = "Malgun Gothic";
         public static float Scale = 1f;
@@ -449,6 +493,7 @@ namespace SoundBalancer
             bar.Invalidate();
         }
 
+        public int Offset { get { return offset; } }
         public void ScrollTop() { offset = 0; Content.Top = 0; bar.Value = 0; bar.Invalidate(); }
     }
 
@@ -533,12 +578,12 @@ namespace SoundBalancer
 
     class FlatButton : Control, IMeasurable
     {
-        static readonly Dictionary<string, Color[]> Kinds = new Dictionary<string, Color[]> {
-            { "primary", new[] { Theme.Accent, Color.White, Theme.AccentHover } },
-            { "remove", new[] { Theme.Surface, Theme.Muted, Theme.H("#FBE3E0") } },
+        static Dictionary<string, Color[]> Kinds { get { return new Dictionary<string, Color[]> {
+            { "primary", new[] { Theme.Accent, Theme.OnAccent, Theme.AccentHover } },
+            { "remove", new[] { Theme.Surface, Theme.Muted, Theme.RemoveHover } },
             { "secondary", new[] { Theme.Fill, Theme.Ink, Theme.FillHover } },
             { "soft", new[] { Theme.AccentSoft, Theme.Accent, Theme.AccentSoftHover } },
-            { "ghost", new[] { Theme.Surface, Theme.Accent, Theme.Fill } } };
+            { "ghost", new[] { Theme.Surface, Theme.Accent, Theme.Fill } } }; } }
         Color bg, fg, hoverBg;
         readonly Color? ghostBg;
         bool hover;
@@ -908,6 +953,26 @@ namespace SoundBalancer
         }
     }
 
+    /// <summary>Choice box; in dark mode its frame and arrow are drawn over Windows' light ones.</summary>
+    class Combo : ComboBox
+    {
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg != 0x000F || !Theme.Dark) return;      // WM_PAINT
+            using (var g = Graphics.FromHwnd(Handle))
+            using (var pen = new Pen(Theme.Border))
+            using (var fill = new SolidBrush(Theme.Fill))
+            {
+                int w = SystemInformation.VerticalScrollBarWidth;
+                var button = new Rectangle(Width - w - 1, 1, w, Height - 2);
+                g.FillRectangle(fill, button);
+                g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+                Theme.Arrow(g, button, false, Enabled);
+            }
+        }
+    }
+
     /// <summary>Number box that reports every committed change.</summary>
     class Spin : NumericUpDown
     {
@@ -924,6 +989,16 @@ namespace SoundBalancer
             TextAlign = HorizontalAlignment.Center;
             BorderStyle = BorderStyle.FixedSingle;
             Width = Theme.Px(chars * 9 + 30);
+            BackColor = Theme.Field;
+            ForeColor = Theme.Ink;
+            if (Theme.Dark) Controls[0].Paint += (s, e) =>
+            {
+                var r = Controls[0].ClientRectangle;
+                var top = new Rectangle(r.X, r.Y, r.Width, r.Height / 2);
+                e.Graphics.Clear(Theme.Fill);
+                Theme.Arrow(e.Graphics, top, true, Enabled);
+                Theme.Arrow(e.Graphics, new Rectangle(r.X, top.Bottom, r.Width, r.Height - top.Height), false, Enabled);
+            };
             this.onChange = onChange;
             ValueChanged += (s, e) => { if (this.onChange != null) this.onChange((double)Value); };
         }
@@ -1066,7 +1141,7 @@ namespace SoundBalancer
 
         public static ComboBox Combo(bool editable, int widthPx = 0)
         {
-            var box = new ComboBox
+            var box = new Combo
             {
                 DropDownStyle = editable ? ComboBoxStyle.DropDown : ComboBoxStyle.DropDownList,
                 Font = Theme.F(10),
@@ -1074,6 +1149,8 @@ namespace SoundBalancer
                 IntegralHeight = false,
                 MaxDropDownItems = 16,
             };
+            box.BackColor = Theme.Field;
+            box.ForeColor = Theme.Ink;
             if (widthPx > 0) box.Width = widthPx;
             if (editable)
             {
@@ -1100,8 +1177,8 @@ namespace SoundBalancer
                 {
                     bool edit = (e.State & DrawItemState.ComboBoxEdit) != 0;
                     bool selected = !edit && (e.State & DrawItemState.Selected) != 0;
-                    Color bg = selected ? Theme.Accent : (box.Enabled ? Color.White : Theme.H("#F2F4F7"));
-                    Color fg = selected ? Color.White : (box.Enabled ? Theme.Ink : Theme.Disabled);
+                    Color bg = selected ? Theme.Accent : (box.Enabled ? Theme.Field : Theme.FieldOff);
+                    Color fg = selected ? Theme.OnAccent : (box.Enabled ? Theme.Ink : Theme.Disabled);
                     using (var brush = new SolidBrush(bg)) e.Graphics.FillRectangle(brush, e.Bounds);
                     if (e.Index >= 0)
                         TextRenderer.DrawText(e.Graphics, box.GetItemText(box.Items[e.Index]), box.Font,

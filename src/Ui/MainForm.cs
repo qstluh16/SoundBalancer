@@ -57,6 +57,8 @@ namespace SoundBalancer
         {
             AutoScaleMode = AutoScaleMode.None;
             Text = AppInfo.Title;
+            var saved = Config.Load();
+            Theme.SetDark(saved.DarkMode);
             BackColor = Theme.Surface;
             Font = Theme.F(10);
             Icon = Ui.AppIconAt(SystemInformation.IconSize);
@@ -68,7 +70,7 @@ namespace SoundBalancer
             DoubleBuffered = true;
 
             E.Form = this;
-            E.InitEngine(Config.Load());
+            E.InitEngine(saved);
             if (S.StartupEnabled && !Program.TestMode)
             {
                 try { ConfigureStartup(true); } catch { }
@@ -151,6 +153,25 @@ namespace SoundBalancer
             Controls.Add(footer);
             ResumeLayout(false);
             UpdateToggleButton();
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.Frame(this); }
+
+        /// <summary>Everything is built anew in the other colours, at the same place.</summary>
+        void SetDark(bool dark)
+        {
+            S.DarkMode = dark;
+            SaveSettings();
+            string status = statusLabel.Text;
+            int offset = body.Offset;
+            Theme.SetDark(dark);
+            BackColor = Theme.Surface;
+            Theme.Frame(this);
+            foreach (var c in Controls.Cast<Control>().ToList()) c.Dispose();
+            BuildShell();
+            BuildBody();
+            statusLabel.Set(status, Theme.Muted);
+            body.ScrollBy(offset);
         }
 
         void ToggleFeature(bool duck)
@@ -422,7 +443,7 @@ namespace SoundBalancer
             lastTick = Clock.Now;
             E.Begin();
             E.WriteDiagnostic("START", string.Format("active={0} style={1} agc={2} release={3} mode={4} latency_ms={5} triggers=[{6}] targets=[{7}]",
-                S.ActiveEnabled, S.ActiveStyle, S.AgcEnabled, S.AgcRelease, S.MeasureMode, S.LatencyMs,
+                S.ActiveEnabled, S.ActiveStyle, S.AgcEnabled, S.AgcReleaseMs, S.MeasureMode, S.LatencyMs,
                 string.Join(", ", S.TriggerApps.Select(t => t.Name)), string.Join(", ", S.TargetApps.Select(t => t.Name))));
             UpdateToggleButton();
             tickTimer.Start();

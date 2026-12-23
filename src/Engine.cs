@@ -82,11 +82,10 @@ namespace SoundBalancer
         const double NormAttackTauS = 0.3;   // the loudness estimate follows a louder stretch this quickly
         const double NormDownRate = 20.0;    // dB/s turning a louder app down
         const double NormOffRate = 3.0;      // dB/s back to the user's own volume when switched off
-        /// <summary>dB/s raising a quieter app back up, for Windows' release-time scale 2 (short) … 7 (long).</summary>
-        public static double NormUpRate(int release) { return 5.0 * Math.Pow(2, AppInfo.DefaultRelease - Rel(release)); }
+        /// <summary>dB/s: the fastest a quieter app is raised back up.</summary>
+        public static double NormUpRate(int releaseMs) { return 7.5 / NormDecayS(releaseMs); }
         /// <summary>How quickly (time constant, s) the loudness estimate lets go of a louder stretch.</summary>
-        public static double NormDecayS(int release) { return 1.5 * Math.Pow(2, Rel(release) - AppInfo.DefaultRelease); }
-        static int Rel(int release) { return Math.Max(AppInfo.MinRelease, Math.Min(AppInfo.MaxRelease, release)); }
+        public static double NormDecayS(int releaseMs) { return Math.Max(1, Math.Min(AppInfo.MaxReleaseMs, releaseMs)) / 1000.0; }   // 0 = at once (1 ms, never divided by zero)
 
         public Settings S;
         public string RegPath;
@@ -631,7 +630,7 @@ namespace SoundBalancer
                 if (st.NormEnergy <= 0.0) st.NormEnergy = energy;
                 else
                 {
-                    double tau = energy > st.NormEnergy ? NormAttackTauS : NormDecayS(S.AgcRelease);
+                    double tau = energy > st.NormEnergy ? NormAttackTauS : NormDecayS(S.AgcReleaseMs);
                     st.NormEnergy += (energy - st.NormEnergy) * (1.0 - Math.Exp(-dt / tau));
                 }
             }
@@ -643,7 +642,7 @@ namespace SoundBalancer
             double level = 10.0 * Math.Log10(st.NormEnergy);
             st.AgcLevel = level;
             double desired = Math.Max(st.AgcFloor, Math.Min(st.AgcCeiling, cfg.AgcTarget - level + st.Headroom));
-            return gain + Math.Max(-NormDownRate * dt, Math.Min(NormUpRate(S.AgcRelease) * dt, desired - gain));
+            return gain + Math.Max(-NormDownRate * dt, Math.Min(NormUpRate(S.AgcReleaseMs) * dt, desired - gain));
         }
 
         void ResetGate()

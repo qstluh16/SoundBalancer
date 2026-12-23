@@ -430,7 +430,7 @@ namespace SoundBalancer.Tests
                 var s = Config.Sanitize(null);
                 A.Eq(s.MeasureMode, "lufs");
                 A.True(s.DefaultTarget.AgcOn, "normalize covers every app once switched on");
-                A.Eq(s.AgcRelease, 4);
+                A.Eq(s.AgcReleaseMs, 1500);
                 A.False(s.AgcEnabled, "normalize itself starts off");
                 A.False(s.AgcMasterBoost);
             });
@@ -438,8 +438,9 @@ namespace SoundBalancer.Tests
             {
                 var s = Config.Sanitize(new Dictionary<string, object> { { "agc_release", 99999 }, { "agc_gate_db", "-90" },
                     { "measure_mode", "nonsense" }, { "active_style", "x" }, { "restore_volume", -5 } });
-                A.Eq(s.AgcRelease, 7);
-                A.Eq(Config.Sanitize(new Dictionary<string, object> { { "agc_release", 0 } }).AgcRelease, 2);
+                A.Eq(s.AgcReleaseMs, 12000);
+                A.Eq(Config.Sanitize(new Dictionary<string, object> { { "agc_release", 0 } }).AgcReleaseMs, 375);
+                A.Eq(Config.Sanitize(new Dictionary<string, object> { { "agc_release_ms", 99999 } }).AgcReleaseMs, 15000);
                 A.Eq(s.AgcGateDb, -60.0);
                 A.Eq(s.MeasureMode, "lufs");
                 A.Eq(s.ActiveStyle, "duck");
@@ -479,14 +480,16 @@ namespace SoundBalancer.Tests
                 s.TriggerApps.Add(new TriggerCfg { Name = AppInfo.MicName, Threshold = -45.0 });
                 s.AgcGateDb = -42.0;
                 s.LatencyMs = 73; s.LatencySamples = 5;
-                s.AgcRelease = 6;
+                s.AgcReleaseMs = 0;
+                A.False(s.DarkMode, "light unless asked"); s.DarkMode = true;
                 Config.Write(s, Harness.TestKey);
                 var back = Config.Load(Harness.TestKey);
                 A.Eq(back.TargetApps[0].AgcTarget, -18.0);
                 A.Eq(back.TriggerApps[0].Name, AppInfo.MicName);
                 A.Eq(back.AgcGateDb, -42.0);
                 A.Eq(back.LatencyMs, 73); A.Eq(back.LatencySamples, 5);
-                A.Eq(back.AgcRelease, 6);
+                A.Eq(back.AgcReleaseMs, 0);
+                A.True(back.DarkMode);
                 // the stored types are the Python build's (it must still be able to read them)
                 using (var key = Registry.CurrentUser.OpenSubKey(Harness.TestKey))
                 {
@@ -495,6 +498,28 @@ namespace SoundBalancer.Tests
                     A.Eq(key.GetValueKind("target_apps"), RegistryValueKind.MultiString);
                     A.Eq(key.GetValueKind("agc_enabled"), RegistryValueKind.DWord);
                     A.Eq(key.GetValueKind("default_target"), RegistryValueKind.String);
+                }
+                Harness.Wipe();
+            });
+            T("release steps 2-7 become the same speed in ms", () =>
+            {
+                for (int step = 2; step <= 7; step++)
+                {
+                    Harness.Wipe();
+                    using (var key = Registry.CurrentUser.CreateSubKey(Harness.TestKey))
+                    {
+                        key.SetValue("agc_release", step, RegistryValueKind.DWord);
+                        key.SetValue("default_target", "{\"agc_on\": false}", RegistryValueKind.String);
+                        key.SetValue("target_apps", new[] { "{\"name\": \"Music.exe\"}" }, RegistryValueKind.MultiString);
+                    }
+                    var s = Config.Load(Harness.TestKey);
+                    A.Near(AudioEngine.NormDecayS(s.AgcReleaseMs), 1.5 * Math.Pow(2, step - 4), 1e-9, "decay as before");
+                    A.Near(AudioEngine.NormUpRate(s.AgcReleaseMs), 5.0 * Math.Pow(2, 4 - step), 1e-9, "rate as before");
+                    s.AgcReleaseMs = 2300;
+                    Config.Write(s, Harness.TestKey);
+                    s = Config.Load(Harness.TestKey);
+                    A.Eq(s.AgcReleaseMs, 2300, "ms wins over the old step");
+                    A.False(s.DefaultTarget.AgcOn, "other apps stay switched off");
                 }
                 Harness.Wipe();
             });
@@ -1129,22 +1154,37 @@ namespace SoundBalancer.Tests
                 h.Run(15);
                 A.Places(v.V, 1.0, 2, "quiet again: raised back after a while");
             });
-            T("normalize: release time 2 raises faster than 7", () =>
+            T("normalize: a short release time raises faster than a long one", () =>
             {
-                Func<int, double> after = release =>
+                Func<int, double, double> after = (release, wait) =>
                 {
-                    var h = agc(s => s.AgcRelease = release);
+                    var h = agc(s => s.AgcReleaseMs = release);
                     FakeMeter m;
                     var v = h.AddApp("Game.exe", 7, out m, volume: 1.0, sourceDb: -5);
                     h.Run(10);
-                    m.SourceDb = -25; h.Run(3);
-                    return Db(v.V);
+                    double low = Db(v.V);
+                    m.SourceDb = -25; h.Run(wait);
+                    return Db(v.V) - low;
                 };
-                double fast = after(2), normal = after(4), slow = after(7);
-                A.Greater(fast, normal + 2, "2 faster than 4");
-                A.Greater(normal, slow + 2, "4 faster than 7");
-                A.Near(AudioEngine.NormUpRate(4), 5.0, 1e-9);
-                A.Near(AudioEngine.NormUpRate(99), AudioEngine.NormUpRate(7), 1e-9, "out of range clamped");
+                double fast = after(375, 3), normal = after(1500, 3), slow = after(12000, 3);
+                A.Greater(fast, normal + 2, "375 faster than 1500");
+                A.Greater(normal, slow + 2, "1500 faster than 12000");
+                foreach (int ms in new[] { 1500, 3000, 12000 }) A.Near(after(ms, ms / 1000.0), 4.0, 0.7, "about 4 dB in the time shown");
+                A.Near(AudioEngine.NormUpRate(99999), AudioEngine.NormUpRate(15000), 1e-9, "out of range clamped");
+            });
+            T("normalize: release time 0 raises at once and stays steady", () =>
+            {
+                foreach (bool smooth in new[] { false, true })
+                {
+                    var h = agc(s => { s.AgcReleaseMs = 0; s.SmoothVolume = smooth; });
+                    FakeMeter m;
+                    var v = h.AddApp("Game.exe", 7, out m, volume: 1.0, sourceDb: -5, lag: 0.07, window: 0.1);
+                    h.Run(10);
+                    A.Near(Db(v.V), -15.0, 0.5, "at the target");
+                    h.Tick(h.ClockF.T, 0.0);         // two ticks at the same moment: no 0 x infinity
+                    m.SourceDb = -15; h.Run(1.5);
+                    for (int i = 0; i < 40; i++) { h.Run(0.05); A.Near(Db(v.V), -5.0, 0.5, "raised, no pumping"); }
+                }
             });
             T("normalize: pauses never raise the volume", () =>
             {
@@ -1499,7 +1539,7 @@ namespace SoundBalancer.Tests
                 {
                     var h = new Harness(s =>
                     {
-                        s.ActiveEnabled = true; s.ActiveStyle = st; s.SmoothVolume = smooth; s.AgcEnabled = withAgc; s.AgcRelease = 2;
+                        s.ActiveEnabled = true; s.ActiveStyle = st; s.SmoothVolume = smooth; s.AgcEnabled = withAgc; s.AgcReleaseMs = 375;
                         s.ShortSoundIgnoreMs = 100; s.RestoreHoldMs = 300; s.DuckFadeMs = 200; s.RestoreFadeMs = 400;
                     });
                     var trig = h.Discord();

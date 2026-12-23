@@ -41,6 +41,7 @@ namespace SoundBalancer
             lagText = lag.Right(new Txt(lagNow(), Theme.F(10, true), Theme.Ink, Theme.Bg), Ui.P(8, 0, 10, 0));
 
             Section(box, "프로그램");
+            Switch(box, "다크 모드 (어두운 화면)", S.DarkMode, v => BeginInvoke(new Action(() => SetDark(v))));
             Check startup = null;
             startup = Switch(box, "Windows 로그인할 때 자동으로 실행", S.StartupEnabled, v =>
             {
@@ -114,8 +115,8 @@ namespace SoundBalancer
         void NormDetails(VBox box)
         {
             Section(box, "맞추기");
-            Number(box, "큰 소리 뒤에 다시 키우는 속도", S.AgcRelease, AppInfo.MinRelease, AppInfo.MaxRelease, 1, "단계", v => S.AgcRelease = v);
-            Hint(box, "2는 빨리 키워 작은 소리도 크게 들리고, 7은 천천히 키워 원래의 강약이 남습니다.");
+            Number(box, "큰 소리 뒤에 다시 키우는 속도", S.AgcReleaseMs, AppInfo.MinReleaseMs, AppInfo.MaxReleaseMs, 100, "ms", v => S.AgcReleaseMs = v);
+            Hint(box, "작아진 소리를 4 dB쯤 다시 키우는 데 걸리는 시간입니다. 짧으면 작은 소리도 금방 크게 들리고, 길면 원래의 강약이 남습니다. 0은 바로 키워서 소리가 출렁일 수 있습니다.");
             Number(box, "이보다 작으면 쉬는 중으로 보기", S.AgcGateDb, -60, -20, 1, E.LevelUnit(), v => S.AgcGateDb = v);
             Number(box, "볼륨을 이 아래로 내리지 않기", S.AgcMinVolume, 0, 100, 1, "%", v => S.AgcMinVolume = v);
             Spin most = null;
