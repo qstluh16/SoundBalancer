@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -63,7 +64,7 @@ namespace SoundBalancer
             int w = Math.Min(Theme.Px(716), area.Width - 40), h = Math.Min(Theme.Px(860), area.Height - 60);
             StartPosition = FormStartPosition.Manual;
             SetBounds(area.Left + (area.Width - w) / 2, area.Top + Math.Max(0, (area.Height - h) / 2 - 20), w, h);
-            MinimumSize = new Size(Math.Min(Theme.Px(580), w), Math.Min(Theme.Px(420), h));   // a small screen with large scaling: never bigger than it
+            MinimumSize = new Size(Math.Min(Theme.Px(660), w), Math.Min(Theme.Px(420), h));   // a small screen with large scaling: never bigger than it
             DoubleBuffered = true;
 
             E.Form = this;
@@ -181,7 +182,15 @@ namespace SoundBalancer
                 foreach (var t in S.TriggerApps.Where(t => t.Name != AppInfo.MicName)) TriggerRow(t);
                 TriggerRow(S.TriggerApps.FirstOrDefault(t => t.Name == AppInfo.MicName) ??
                            new TriggerCfg { Name = AppInfo.MicName, Threshold = AppInfo.DefaultMicThreshold, On = false });
-                page.Add(new Panel { Height = Theme.Px(3), BackColor = Theme.Level }, Ui.P(12, 0, 12, 0));     // sets the two lists apart
+                var dots = page.Add(new Panel { Height = Theme.Px(4), BackColor = Theme.Surface }, Ui.P(12, 4, 12, 0));     // sets the two lists apart; a solid line looked like a level bar
+                dots.Resize += (s, e) => dots.Invalidate();
+                dots.Paint += (s, e) =>
+                {
+                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    int d = dots.Height - 1;
+                    using (var b = new SolidBrush(Theme.Level))
+                        for (int x = 0; x + d < dots.Width; x += Theme.Px(10)) e.Graphics.FillEllipse(b, x, 0, d, d);
+                };
                 Heading(S.ActiveStyle == "comp" ? "이 앱의 큰 소리를 줄이기" : "이 앱의 소리를 줄이기", () => AddTargets(true));
             }
             else Heading("앱마다 이 크기에 맞추기", () => AddTargets(false));
@@ -245,6 +254,7 @@ namespace SoundBalancer
             var row = NewRow(t.Name, mic ? "내 마이크" : Show(t.Name), twice && t.Title != "" ? t.Title : null, Theme.Surface, false, mic ? (bool?)t.On : null, micSwitch,
                              mic ? null : drop, t.Threshold, v => { t.Threshold = v; value.Set(Level(v, unit), Theme.Ink); ScheduleSave(); }, out item, out line);
             row.Trigger = t;
+            if (mic) item.BorderColor = Theme.Surface;      // the last row: the dotted line follows
             row.Ncf = AppInfo.Fold(t.Name);
             value = line.Left(new Txt(Level(t.Threshold, unit), Theme.F(11, true), Theme.Ink, Theme.Surface));
             line.Left(new Txt("보다 커지면 작동", Theme.F(10.5f), Theme.Ink, Theme.Surface));
@@ -277,7 +287,7 @@ namespace SoundBalancer
             if (duck && comp)
             {
                 text("를 넘는 부분만", 0);
-                line.Left(RatioBox(t, name), Ui.P(8, 0, 0, 0));
+                RatioBox(line, t, name, bg);
             }
             else if (duck)
             {
@@ -289,41 +299,33 @@ namespace SoundBalancer
             if (isDefault) item.Add(Ui.Wrap("기본값입니다. 위에 따로 등록하지 않은 앱은 모두 이 값을 따릅니다.", bg, null, 10), Ui.P(0, 6, 0, 0));
         }
 
-        static string RatioName(double r)
+        /// <summary>Four named strengths; the last entry shows a box to type any other ratio, 1:1 to 10:1.</summary>
+        void RatioBox(HBox line, TargetCfg t, string name, Color bg)
         {
-            string name = r > Dsp.LimiterAbove ? "넘지 않게 " : r == 2 ? "약하게 " : r == 4 ? "보통 " : r == 8 ? "강하게 " : "";
-            return name + (r > Dsp.LimiterAbove ? "∞" : r.ToString("0.##", CultureInfo.InvariantCulture)) + ":1";
-        }
-
-        /// <summary>Four named strengths; the last entry opens every half step from 1:1 to 10:1.</summary>
-        ComboBox RatioBox(TargetCfg t, string name)
-        {
-            var box = Ui.Combo(false, Theme.Px(150));
+            var values = new[] { 2.0, 4.0, 8.0, Dsp.LimiterRatio };
+            var box = line.Left(Ui.Combo(false, Theme.Px(130)), Ui.P(8, 0, 0, 0));
             box.AccessibleName = name + " 줄이는 세기";
-            var values = new List<double>();
-            bool filling = false;
-            Action<bool> fill = all =>
+            box.Items.AddRange(new object[] { "약하게 2:1", "보통 4:1", "강하게 8:1", "넘지 않게 ∞:1", "다른 비율…" });
+            int now = t.ActiveRatio > Dsp.LimiterAbove ? 3 : Array.IndexOf(values, t.ActiveRatio);
+            box.SelectedIndex = now < 0 ? 4 : now;
+            var typed = line.Left(new Spin(t.ActiveRatio, 1, Dsp.LimiterAbove, 0.5, v =>
             {
-                filling = true;
-                values = new List<double> { 2, 4, 8, Dsp.LimiterRatio };
-                if (all) values.AddRange(Enumerable.Range(2, 19).Select(i => i / 2.0));
-                double now = t.ActiveRatio > Dsp.LimiterAbove ? Dsp.LimiterRatio : t.ActiveRatio;
-                values.Add(now);
-                values = values.Distinct().OrderBy(v => v).ToList();
-                box.Items.Clear();
-                foreach (double v in values) box.Items.Add(RatioName(v));
-                if (!all) box.Items.Add("다른 비율…");
-                box.SelectedIndex = values.IndexOf(now);
-                filling = false;
-            };
-            fill(false);
+                if (box.SelectedIndex != 4) return;      // hiding the box commits what was typed, after a named strength was picked
+                t.ActiveRatio = v;
+                ScheduleSave();
+            }, 4) { AccessibleName = name + " 비율" }, Ui.P(6, 0, 0, 0));
+            var unit = line.Left(new Txt(":1", Theme.F(10.5f), Theme.Ink, bg));
+            Action<bool> show = on => { line.SetCollapsed(typed, !on); line.SetCollapsed(unit, !on); };
+            show(now < 0);
             box.SelectedIndexChanged += (s, e) =>
             {
-                if (filling) return;
-                if (box.SelectedIndex < values.Count) { t.ActiveRatio = values[box.SelectedIndex]; ScheduleSave(); return; }
-                box.BeginInvoke(new Action(() => { if (box.IsDisposed) return; fill(true); box.DroppedDown = true; }));
+                bool other = box.SelectedIndex == 4;
+                if (other) typed.SetValue(t.ActiveRatio);       // goes on from the strength chosen so far
+                else { t.ActiveRatio = values[box.SelectedIndex]; ScheduleSave(); }
+                show(other);
+                Relayout();
+                if (other) BeginInvoke(new Action(() => { if (!typed.IsDisposed) { typed.Focus(); typed.Select(0, typed.Text.Length); } }));
             };
-            return box;
         }
 
         string Level(double v, string unit = null) { return F0(v).Replace('-', '−') + " " + (unit ?? E.LevelUnit()); }
