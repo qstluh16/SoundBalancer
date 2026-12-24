@@ -22,7 +22,7 @@ namespace SoundBalancer
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
         public const string Version = "1.6.2";
-        public static readonly string Title = "Sound Balancer v" + Version;      // the same as the exe's name
+        public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
         public const string MicName = "__mic__";          // trigger entry that means "my microphone"

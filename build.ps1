@@ -1,5 +1,5 @@
 # Builds 사운드 밸런서 with the C# compiler that ships with Windows (.NET Framework 4.8). Nothing to install.
-#   .\build.ps1          -> dist\사운드 밸런서 v<version>.exe
+#   .\build.ps1          -> dist\SoundBalancer-v<version>.exe
 #   .\build.ps1 -Tests   -> builds and runs the test runner too
 param([switch]$Tests)
 $ErrorActionPreference = "Stop"
@@ -27,7 +27,7 @@ if ($Tests) {
 
 if ($ui) {
     # csc mangles non-ASCII output names, so build under an ASCII name and rename
-    $exe = Join-Path $dist ("Sound Balancer v$version.exe")
+    $exe = Join-Path $dist ("SoundBalancer-v$version.exe")
     $tmp = Join-Path $dist "SoundBalancer.build.exe"
     $icon = Join-Path $here "app_icon.ico"
     & $csc @common /target:winexe "/out:$tmp" "/win32icon:$icon" "/resource:$icon,app.ico" "/win32manifest:$(Join-Path $here 'app.manifest')" @core @ui
