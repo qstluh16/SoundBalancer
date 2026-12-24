@@ -111,6 +111,7 @@ namespace SoundBalancer
         double? gateAboveSince, gateBelowSince;
         public double GateLevel = AppInfo.MeterFloorDb;
         public string GateBy;        // the trigger that is above its threshold (the loudest one)
+        public int Ducked;           // apps with sound sessions that are reduced now
         public bool GateOn;          // ducking is on this tick (trigger above its threshold, or the return delay)
         public double TriggerLevel = AppInfo.MeterFloorDb;
         public Dictionary<string, double> TriggerReadings = new Dictionary<string, double>();
@@ -171,6 +172,7 @@ namespace SoundBalancer
         public void Begin()
         {
             State.Clear();
+            Ducked = 0;
             ResetGate();
             NextScan = 0.0;
             triggerKey = null;
@@ -1347,14 +1349,16 @@ namespace SoundBalancer
         /// <summary>One plain line for the window; the numbers are on the app rows.</summary>
         void UpdateStatus(bool activeOn, bool latched, bool holding)
         {
+            // (a listed app that is not running has a state too)
+            var here = new HashSet<string>(SessionCache.Select(x => x.Ncf));
+            int ducked = Ducked = State.Count(p => p.Value.Gr >= 0.5 && here.Contains(p.Key));
             if (OwnMuted) { SetStatus("볼륨 믹서에서 사운드 밸런서가 음소거되어 소리를 잴 수 없습니다. 음소거를 풀어 주세요."); return; }
             var parts = new List<string>();
-            int ducked = State.Values.Count(st => st.Gr >= 0.5);
             if (activeOn)
                 parts.Add(TriggerTargets.Count == 0 ? "소리를 들을 앱이 켜지기를 기다리는 중" : holding ? "말이 끝나서 곧 되돌립니다"
                           : latched ? (GateBy == AppInfo.MicName ? "내가 말하는 중" : AppInfo.Show(GateBy) + "에서 말하는 중") + (ducked > 0 ? " · 앱 " + ducked + "개를 줄이고 있어요" : "")
                           : "소리가 나기를 기다리는 중");
-            int leveled = State.Values.Count(st => Math.Abs(st.AgcGain) >= 0.3);
+            int leveled = State.Count(p => Math.Abs(p.Value.AgcGain) >= 0.3 && here.Contains(p.Key));
             if (S.AgcEnabled && !latched) parts.Add(leveled > 0 ? "앱 " + leveled + "개의 크기를 맞추는 중" : "소리가 나는 앱의 크기를 맞춥니다");
             if (MasterBoost > 0.05) parts.Add("Windows 전체 볼륨 +" + MasterBoost.ToString("F1", CultureInfo.InvariantCulture) + " dB");
             SetStatus(string.Join(" · ", parts));

@@ -1916,6 +1916,23 @@ namespace SoundBalancer.Tests
                 A.Eq(list(b), 1, "service restart");
             });
 
+            // ── 1.6.2 ──
+            T("every file name this program ever had counts as itself", () =>
+            {
+                foreach (string n in new[] { "Sound Balancer v1.6.1.exe", "Sound.Balancer.v1.6.1.exe", "SoundBalancer-v1.6.0.exe", "사운드 밸런서 v1.5.0.exe",
+                                             "사운드 밸런서.exe", "sound_balancer.exe", "audio_ducker.exe", "오디오 더킹 v2.exe" })
+                    A.True(AppInfo.IsSelfApp(AppInfo.Fold(n)), n);
+                foreach (string n in new[] { "Discord.exe", "SoundVolumeView.exe", "Sound Recorder.exe" }) A.False(AppInfo.IsSelfApp(AppInfo.Fold(n)), n);
+            });
+            T("status counts only apps that are there", () =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; });
+                foreach (string n in new[] { "Music.exe", "closed1.exe", "closed2.exe" }) h.Target(n, t => { t.ActiveOn = true; t.ActivePercent = 30; });
+                h.AddApp("Music.exe", 7, 1.0, -20);
+                h.Discord(-36, -20);
+                h.Run(3);
+                A.True(h.Statuses.Last().Contains("앱 1개를 줄이고"), h.Statuses.Last());
+            });
             // ── 1.6.0 ──
             Func<Action<Harness>, Harness> raisedThenGone = before =>
             {

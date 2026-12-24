@@ -21,8 +21,8 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.6.1";
-        public static readonly string Title = Name + " v" + Version;
+        public const string Version = "1.6.2";
+        public static readonly string Title = "Sound Balancer v" + Version;      // the same as the exe's name
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
         public const string MicName = "__mic__";          // trigger entry that means "my microphone"
@@ -35,7 +35,8 @@ namespace SoundBalancer
         public const int MinReleaseMs = 0, MaxReleaseMs = 15000, DefaultReleaseMs = 1500;   // normalize release time
         public static readonly int OwnPid = System.Diagnostics.Process.GetCurrentProcess().Id;
         // Any copy of this program (old or new build, Python or C#) counts as "this program".
-        public static readonly string[] SelfNamePrefixes = { "오디오 더킹", "사운드 밸런서", "audio_ducker", "soundbalancer", "sound_balancer" };
+        // Compared without spaces, dots, _ and -: GitHub turns the spaces of a file name into dots.
+        public static readonly string[] SelfNamePrefixes = { "오디오더킹", "사운드밸런서", "audioducker", "soundbalancer" };
         public static readonly string[] Curves = { "linear", "fast", "slow", "smooth" };
 
         // Settings stay under the old key so existing configurations carry over.
@@ -50,8 +51,9 @@ namespace SoundBalancer
 
         public static bool IsSelfApp(string ncf)
         {
+            string plain = ncf.Replace(" ", "").Replace(".", "").Replace("_", "").Replace("-", "");
             foreach (string p in SelfNamePrefixes)
-                if (ncf.StartsWith(p.ToLowerInvariant(), StringComparison.Ordinal)) return true;
+                if (plain.StartsWith(p, StringComparison.Ordinal)) return true;
             return false;
         }
 

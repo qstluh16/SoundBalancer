@@ -27,8 +27,21 @@ namespace SoundBalancer
             if (!E.Running) return;
             Stop(false);
             pausedUntil = DateTime.Now.AddMinutes(PauseMinutes);
-            pauseJob = Ui.After(PauseMinutes * 60000, () => { EndPause(); AutoStartMonitoring(); });
+            WaitForPauseEnd();
+            trayKind = -1;           // same icon as off, other text
+            ShowTray();
             SetStatus("쉬는 중 · " + pausedUntil.ToString("tt h:mm", new CultureInfo("ko-KR")) + "에 다시 켭니다");
+        }
+
+        /// <summary>By the clock: a timer of 30 minutes stands still while the computer sleeps.</summary>
+        void WaitForPauseEnd()
+        {
+            pauseJob = Ui.After(10000, () =>
+            {
+                if (DateTime.Now < pausedUntil) { WaitForPauseEnd(); return; }
+                EndPause();
+                AutoStartMonitoring();
+            });
         }
 
         void EndPause()

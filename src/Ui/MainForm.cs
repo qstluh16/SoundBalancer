@@ -209,7 +209,12 @@ namespace SoundBalancer
             BuildBody();
             if (E.Running && !E.AnyFeatureOn()) { Stop(); stoppedByTabs = true; }
             else if (stoppedByTabs && !E.Running) { if (Start(true)) noticeUntil = 0; }
-            else RestartIfRunning();
+            else
+            {
+                bool was = E.Running;
+                RestartIfRunning();
+                stoppedByTabs = was && !E.Running;      // the feature that is left has no app to listen to
+            }
         }
 
         static Control FocusedIn(ContainerControl c)
@@ -323,7 +328,6 @@ namespace SoundBalancer
             var scale = item.Add(new HBox(Theme.Bg), Ui.P(0, 0, 0, 4));
             scale.Left(new Txt("조용함", Theme.F(8.5f), Theme.Muted, Theme.Bg));
             scale.Right(new Txt("아주 큼", Theme.F(8.5f), Theme.Muted, Theme.Bg));
-            scale.Fill(new Txt("보통 말소리", Theme.F(8.5f), Theme.Muted, Theme.Bg) { Center = true });
             item.Add(line);
             value = line.Left(new Txt(Num(t.Threshold), Theme.F(11, true), Theme.Ink, Theme.Bg));
             line.Left(new Txt("보다 커지면 작동", Theme.F(10.5f), Theme.Ink, Theme.Bg), Ui.P(3, 0, 0, 0));
@@ -588,7 +592,7 @@ namespace SoundBalancer
         }
 
         /// <summary>0: off, 1: on, 2: reducing something now.</summary>
-        int Doing() { return !E.Running ? 0 : E.State.Values.Any(s => s.Gr >= 0.5) ? 2 : 1; }
+        int Doing() { return !E.Running ? 0 : E.Ducked > 0 ? 2 : 1; }
 
         void ShowStatus()
         {
@@ -623,13 +627,13 @@ namespace SoundBalancer
 
         const string CannotHear = "소리를 잴 수 없음";
 
-        static void Put(Row row, double heard, double left, string text, bool active, string note = "")
+        void Put(Row row, double heard, double left, string text, bool active, string note = "")
         {
             if (row.Bar != null) row.Bar.Show(heard, left);
             // numbers change with every reading: twice a second is enough to read them, and text costs the most to draw
             Color color = active ? Theme.Accent : Theme.Muted;
             double now = Clock.Now;
-            if (row.Readout.ForeColor == color && row.Readout.Text != "" && now - row.ReadAt < 0.5) return;
+            if (E.Running && row.Readout.ForeColor == color && row.Readout.Text != "" && now - row.ReadAt < 0.5) return;
             row.ReadAt = now;
             row.Readout.Set(text, color);
             if (row.Note != null) row.Note.Set(note, Theme.Muted);
