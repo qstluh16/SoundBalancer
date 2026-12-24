@@ -110,13 +110,16 @@ namespace SoundBalancer
         bool gateLatched;
         double? gateAboveSince, gateBelowSince;
         public double GateLevel = AppInfo.MeterFloorDb;
+        public string GateBy;        // the trigger that is above its threshold (the loudest one)
         public bool GateOn;          // ducking is on this tick (trigger above its threshold, or the return delay)
         public double TriggerLevel = AppInfo.MeterFloorDb;
         public Dictionary<string, double> TriggerReadings = new Dictionary<string, double>();
         public double TriggerBoost, MasterBoost;
-        readonly Dictionary<string, Ring> boostGiven = new Dictionary<string, Ring>();   // per trigger app: normalize + boost really applied (100 % is the end)
+        readonly Dictionary<string, Ring> boostGiven = new Dictionary<string, Ring>();   // per trigger app: the gain really applied (100 % is the end)
         public IMasterVolume Master;
         public double? MasterBaseDb, MasterLastDb;
+        double masterRetryAt = -1e9, mastersAt = -1e9;
+        string masterFail;
         public List<SessionEntry> SessionCache = new List<SessionEntry>();
         public Dictionary<string, OriginalVolume> OriginalVolumes = new Dictionary<string, OriginalVolume>();
         Dictionary<string, double> lastSet = new Dictionary<string, double>();
@@ -133,7 +136,13 @@ namespace SoundBalancer
         public readonly List<string> DiagnosticLines = new List<string>();
         public double NextScan;
         public double OwnGainDb;
-        bool ownMuted;
+        bool ownMuted, ownMuteFlag;
+        /// <summary>This program is muted in the volume mixer and hears nothing because of it.</summary>
+        public bool OwnMuted { get; private set; }
+        readonly Dictionary<string, double> unheard = new Dictionary<string, double>();   // apps whose sound could not be opened, until when that counts
+        public bool Unheard(string ncf) { double until; return OwnMuted || (unheard.TryGetValue(ncf, out until) && Now() < until); }
+        const double IdleKeepS = 10.0;       // keep listening to an app this long after its last stream stopped
+        bool lookIdle;
         const double ForgetAppS = 60.0;      // an app gone this long is forgotten (a quick restart keeps its state)
         public double MeterWindowS = LoudnessCapture.MeterWindowS;
         public double? FixedLatencyS;
@@ -272,22 +281,13 @@ namespace SoundBalancer
             double now = Clock.UnixNow;
             double cutoff = now - PendingKeepS;
             var remaining = recoveryJournal.Where(i => JNum(i, "saved_at", now) >= cutoff).ToList();
-            foreach (var item in remaining.Where(i => i.ContainsKey("master_db")).ToList())
-            {
-                remaining.Remove(item);
-                try
-                {
-                    var master = MasterFactory();
-                    if (master.DeviceId == JStr(item, "master_device"))
-                    {
-                        master.SetDb(JNum(item, "master_db", 0));
-                        WriteDiagnostic("RECOVER", string.Format(CultureInfo.InvariantCulture, "master volume {0:F1} dB", JNum(item, "master_db", 0)));
-                    }
-                }
-                catch { }
-            }
+            // a raised master whose device is not here (or audio not ready yet) stays pending until it is
+            PendingRestore.AddRange(remaining.Where(i => i.ContainsKey("master_db")));
+            remaining.RemoveAll(i => i.ContainsKey("master_db"));
+            RestoreMasters();
             if (remaining.Count == 0)
             {
+                if (recoveryJournal.Count > 0) SaveRecoveryJournal();
                 recoveryJournal = new List<Dictionary<string, object>>();
                 return 0;
             }
@@ -324,8 +324,29 @@ namespace SoundBalancer
         public virtual ILevelSource MakeCapture(int pid)
         {
             var capture = new LoudnessCapture(pid, S.MeasureMode);
-            capture.Start();
+            capture.Begin();       // no waiting: a slow start froze the window and every volume for up to 3 s per app
             return capture;
+        }
+
+        /// <summary>One capture stopped. If it never got going, wait before trying again and say so in the window.</summary>
+        void CaptureEnded(int pid, string ncf, ILevelSource source, double now)
+        {
+            var capture = source as LoudnessCapture;
+            if (capture == null || capture.Started) return;
+            CaptureFailed(pid, ncf, capture.Error, now);
+        }
+
+        void CaptureFailed(int pid, string ncf, string why, double now)
+        {
+            CaptureFailUntil[pid] = now + 5.0;
+            unheard[ncf] = now + 12.0;                // past the next try
+            WriteDiagnostic("CAPTURE_FAIL", "pid=" + pid + " app='" + ncf + "' " + why);
+        }
+
+        void CaptureWorks(string ncf, ILevelSource source)
+        {
+            var capture = source as LoudnessCapture;
+            if (unheard.Count > 0 && capture != null && capture.Started) unheard.Remove(ncf);
         }
 
         /// <summary>A capture's level, corrected for our own mixer volume (process-loopback captures run inside
@@ -361,6 +382,7 @@ namespace SoundBalancer
             Captures.Clear();
             SelfCaptures.Clear();
             CaptureFailUntil.Clear();
+            unheard.Clear();
             TriggerTargets = new List<TriggerTarget>();
             triggerDesired = new List<KeyValuePair<TriggerCfg, int>>();
             ProtectedPids = new HashSet<int>();
@@ -452,18 +474,15 @@ namespace SoundBalancer
                 int pid = d.Value;
                 ILevelSource capture;
                 Captures.TryGetValue(pid, out capture);
-                if (capture != null && !capture.Alive) { Captures.Remove(pid); capture = null; }
+                string ncf = AppInfo.Fold(d.Key.Name);
+                if (capture != null && !capture.Alive) { CaptureEnded(pid, ncf, capture, now); capture.Stop(); Captures.Remove(pid); capture = null; }
+                if (capture != null) CaptureWorks(ncf, capture);
                 if (capture == null)
                 {
                     double until;
                     if (CaptureFailUntil.TryGetValue(pid, out until) && until > now) continue;
                     try { capture = MakeCapture(pid); }
-                    catch (Exception e)
-                    {
-                        CaptureFailUntil[pid] = now + 5.0;
-                        WriteDiagnostic("CAPTURE_FAIL", "trigger pid=" + pid + " " + e.Message);
-                        continue;
-                    }
+                    catch (Exception e) { CaptureFailed(pid, ncf, e.Message, now); continue; }
                     Captures[pid] = capture;
                 }
                 current.Add(new TriggerTarget(d.Key, pid, capture));
@@ -507,10 +526,13 @@ namespace SoundBalancer
             double now = Now();
             var wanted = new Dictionary<int, string>();
             foreach (var sess in SessionCache)
-                if (wantedNames.Contains(sess.Ncf) && !wanted.ContainsKey(sess.Pid)) wanted[sess.Pid] = sess.Ncf;
+                if (wantedNames.Contains(sess.Ncf) && !wanted.ContainsKey(sess.Pid) &&
+                    (sess.Ctl == null || sess.Active || now - sess.ActiveAt < IdleKeepS)) wanted[sess.Pid] = sess.Ncf;   // listening costs CPU even in silence
             foreach (int pid in SelfCaptures.Keys.ToList())
             {
-                if (wanted.ContainsKey(pid) && SelfCaptures[pid].Value.Alive) continue;
+                var had = SelfCaptures[pid];
+                if (wanted.ContainsKey(pid) && had.Value.Alive) { CaptureWorks(had.Key, had.Value); continue; }
+                if (wanted.ContainsKey(pid)) CaptureEnded(pid, had.Key, had.Value, now);
                 try { SelfCaptures[pid].Value.Stop(); } catch { }
                 SelfCaptures.Remove(pid);
             }
@@ -519,12 +541,21 @@ namespace SoundBalancer
                 double until;
                 if (SelfCaptures.ContainsKey(kv.Key) || (CaptureFailUntil.TryGetValue(kv.Key, out until) && until > now)) continue;
                 try { SelfCaptures[kv.Key] = new KeyValuePair<string, ILevelSource>(kv.Value, MakeCapture(kv.Key)); }
-                catch (Exception e)
-                {
-                    CaptureFailUntil[kv.Key] = now + 5.0;
-                    WriteDiagnostic("CAPTURE_FAIL", "pid=" + kv.Key + " app='" + kv.Value + "' " + e.Message);
-                }
+                catch (Exception e) { CaptureFailed(kv.Key, kv.Value, e.Message, now); }
             }
+        }
+
+        /// <summary>Between scans: did an app that was idle start a stream? Then scan at once.</summary>
+        bool IdleWoke()
+        {
+            foreach (var sess in SessionCache)
+            {
+                if (sess.Ctl == null || sess.Active) continue;
+                int state;
+                try { sess.Ctl.GetState(out state); } catch { continue; }
+                if (state == 1) return true;
+            }
+            return false;
         }
 
         // ── sessions ──
@@ -535,6 +566,8 @@ namespace SoundBalancer
             var seenBefore = new HashSet<string>(SessionCache.Select(x => x.Sid));
             SessionCache = cache;
             double? own = sc.OwnVolume;
+            var real = sc as SessionScanner;
+            ownMuteFlag = (own.HasValue && own.Value <= 0.001) || (real != null && real.OwnMuted);
             if (own.HasValue)
             {
                 bool muted = own.Value <= 0.001;
@@ -588,6 +621,7 @@ namespace SoundBalancer
                     dirty = true;
                 }
             }
+            if (Now() - mastersAt >= 3.0) RestoreMasters();
             foreach (string sid in baseCache.Keys.Where(k => !live.Contains(k)).ToList()) baseCache.Remove(sid);
             if (dirty) SaveRecoveryJournal();
         }
@@ -654,14 +688,13 @@ namespace SoundBalancer
             if (TriggerReadings.Count > 0) TriggerReadings = new Dictionary<string, double>();   // the window would keep showing the last one
         }
 
-        /// <summary>A trigger app's own level: our gains (normalize, boost) are taken off, as far as they are in what
+        /// <summary>A trigger app's own level: our gains (normalize, boost, the cut for a raised master) are taken off, as far as they are in what
         /// the meter shows, so its threshold means the same whatever normalize does to it.</summary>
         public double ReadTriggerLevel(ILevelSource capture, string name, double now)
         {
             double value = ReadLevel(capture);
             if (value <= AppInfo.MeterFloorDb + 0.5) return value;
             Ring given;
-            value += MasterBoost;
             // (its sound may come from a helper process with another name)
             if (!boostGiven.TryGetValue(AppInfo.Fold(name), out given)) given = boostGiven.Values.FirstOrDefault();
             return given == null ? value : value - Dsp.WindowedGain(given, now, LatencyS(), MeterWindowS);
@@ -672,7 +705,7 @@ namespace SoundBalancer
         void UpdateGate(double now, out bool latched, out bool holding)
         {
             bool above = false;
-            double level = AppInfo.MeterFloorDb;
+            double level = AppInfo.MeterFloorDb, loudest = double.MinValue;
             var readings = new Dictionary<string, double>();
             foreach (var t in TriggerTargets)
             {
@@ -683,7 +716,9 @@ namespace SoundBalancer
                 double prev;
                 readings[key] = readings.TryGetValue(key, out prev) ? Math.Max(prev, value) : Math.Max(AppInfo.MeterFloorDb, value);
                 level = Math.Max(level, value);
-                if (value > t.Cfg.Threshold) above = true;
+                if (value <= t.Cfg.Threshold) continue;
+                above = true;
+                if (value > loudest) { loudest = value; GateBy = t.Cfg.Name; }
             }
             TriggerReadings = readings;
             GateLevel = level;
@@ -962,6 +997,7 @@ namespace SoundBalancer
         }
         // ── boost past 100 % (raise the master, take it back off every other app) ──
         public virtual IMasterVolume MasterFactory() { return new MasterVolume(); }
+        public virtual IMasterVolume OpenMaster(string deviceId) { return new MasterVolume(deviceId); }
 
         double MasterRoom()
         {
@@ -972,14 +1008,25 @@ namespace SoundBalancer
             }
             string def = scanner != null ? scanner.DefaultDevice : null;
             if (Master != null && !string.IsNullOrEmpty(def) && def != Master.DeviceId) ReleaseMaster();   // output switched
-            if (Master == null)
-            {
-                try { Master = MasterFactory(); }
-                catch (Exception e) { WriteDiagnostic("MASTER_FAIL", e.Message); return 0.0; }
-            }
             double current;
-            try { current = Master.GetDb(); }
-            catch { ReleaseMaster(); return 0.0; }
+            try
+            {
+                if (Master == null)
+                {
+                    if (Now() < masterRetryAt) return 0.0;
+                    RestoreMasters();             // back after being unplugged while raised: its own volume first
+                    Master = MasterFactory();
+                }
+                current = Master.GetDb();
+                masterFail = null;
+            }
+            catch (Exception e)
+            {
+                ReleaseMaster();
+                masterRetryAt = Now() + 2.0;      // no output device: not 20 times a second
+                if (masterFail != e.Message) WriteDiagnostic("MASTER_FAIL", masterFail = e.Message);
+                return 0.0;
+            }
             if (!MasterLastDb.HasValue) MasterBaseDb = current;                       // not raised: follow the user's master
             else if (Math.Abs(current - MasterLastDb.Value) > 0.5)
             {
@@ -1020,11 +1067,42 @@ namespace SoundBalancer
         {
             if (Master != null && MasterLastDb.HasValue && MasterBaseDb.HasValue)
             {
-                try { Master.SetDb(MasterBaseDb.Value); } catch { }
+                bool back;
+                try { Master.SetDb(MasterBaseDb.Value); back = Math.Abs(Master.GetDb() - MasterBaseDb.Value) < 3.0; }
+                catch { back = false; }
+                if (!back)      // unplugged while raised: Windows keeps the raised volume for it
+                {
+                    string id = Master.DeviceId;
+                    PendingRestore.RemoveAll(i => i.ContainsKey("master_db") && JStr(i, "master_device") == id);
+                    PendingRestore.Add(new Dictionary<string, object> { { "master_device", id }, { "master_db", MasterBaseDb.Value }, { "saved_at", Clock.UnixNow } });
+                    MasterLastDb = null;
+                    SaveRecoveryJournal();
+                }
             }
             Master = null;
             MasterBoost = 0.0;
             MasterBaseDb = MasterLastDb = null;
+        }
+
+        /// <summary>Raised masters that could not be put back (device unplugged, or a crash): once their device is there.</summary>
+        void RestoreMasters()
+        {
+            mastersAt = Now();
+            bool changed = false;
+            foreach (var item in PendingRestore.Where(i => i.ContainsKey("master_db")).ToList())
+            {
+                try
+                {
+                    var master = OpenMaster(JStr(item, "master_device"));
+                    double db = JNum(item, "master_db", 0);
+                    if (master.GetDb() > db) master.SetDb(db);       // lower: the user already turned it down
+                    PendingRestore.Remove(item);
+                    changed = true;
+                    WriteDiagnostic("RECOVER", string.Format(CultureInfo.InvariantCulture, "master volume {0:F1} dB", db));
+                }
+                catch { }
+            }
+            if (changed) SaveRecoveryJournal();
         }
 
         // ── the tick ──
@@ -1037,7 +1115,7 @@ namespace SoundBalancer
             bool activeOn = S.ActiveEnabled && S.TriggerApps.Any(t => t.On);
             bool agcOn = S.AgcEnabled;
 
-            bool scanning = now >= NextScan;
+            bool scanning = now >= NextScan || ((lookIdle = !lookIdle) && IdleWoke());
             if (scanning)
             {
                 // a failed scan (audio service restarting, device switching) keeps the last list for this tick:
@@ -1087,6 +1165,8 @@ namespace SoundBalancer
                 double prev;
                 measured[kv.Key] = measured.TryGetValue(kv.Key, out prev) ? Math.Max(prev, level) : level;
             }
+
+            OwnMuted = ownMuteFlag && GateLevel <= AppInfo.MeterFloorDb && !measured.Values.Any(v => v > KWeightedMeter.DeepFloorDb + 1.0);
 
             double lag = LatencyS();
             var protectedIds = new HashSet<string>(S.ProtectedAudioSessionIds);
@@ -1160,7 +1240,8 @@ namespace SoundBalancer
                 }
                 st.Gr = Math.Min(AppInfo.MaxGrDb, st.ActiveGr);
                 // (not a trigger app: its own processes are never adjusted, so a wiggle would only exist on paper)
-                if (((activeAllowed && activeOn) || (agcAllowed && agcOn)) && !triggerNames.Contains(ncf) && !untouched.Contains(ncf)) ProbeStep(st, ncf, hasLevel, levelRaw, now, lag);
+                // (volume % sets the volume whatever the app's level is: nothing to find out)
+                if (((activeAllowed && activeOn && style != "duck") || (agcAllowed && agcOn)) && !triggerNames.Contains(ncf) && !untouched.Contains(ncf)) ProbeStep(st, ncf, hasLevel, levelRaw, now, lag);
                 else { st.ProbeDb = 0.0; st.ProbePairAt = -1; }
                 // the wiggle stays out of the gain record: normalize and ducking must not react to it (they would move
                 // the volume in step with our pattern and blur the answer); it is only a ±1 dB flutter for them.
@@ -1219,7 +1300,7 @@ namespace SoundBalancer
                 if (triggerFamily)
                 {
                     double own = SessionBaseVolume(sess, now), other;
-                    double fits = own <= 0.001 ? 0.0 : Math.Min(boost, -20.0 * Math.Log10(Math.Min(1.0, own)) - extra);
+                    double fits = own <= 0.001 ? 0.0 : Math.Min(boost + extra, -20.0 * Math.Log10(Math.Min(1.0, own)));
                     given[ncf] = given.TryGetValue(ncf, out other) ? Math.Min(other, fits) : fits;
                 }
                 if (activePart > 0.05) activeTouched.Add(sess.Sid);
@@ -1266,12 +1347,15 @@ namespace SoundBalancer
         /// <summary>One plain line for the window; the numbers are on the app rows.</summary>
         void UpdateStatus(bool activeOn, bool latched, bool holding)
         {
+            if (OwnMuted) { SetStatus("볼륨 믹서에서 사운드 밸런서가 음소거되어 소리를 잴 수 없습니다. 음소거를 풀어 주세요."); return; }
             var parts = new List<string>();
+            int ducked = State.Values.Count(st => st.Gr >= 0.5);
             if (activeOn)
-                parts.Add(TriggerTargets.Count == 0 ? "소리를 들을 앱이 켜지기를 기다리는 중" : holding ? "말이 끝나서 되돌리기 전에 기다리는 중"
-                          : latched ? "소리가 나서 다른 앱을 줄이는 중" : "소리가 나기를 기다리는 중");
+                parts.Add(TriggerTargets.Count == 0 ? "소리를 들을 앱이 켜지기를 기다리는 중" : holding ? "말이 끝나서 곧 되돌립니다"
+                          : latched ? (GateBy == AppInfo.MicName ? "내가 말하는 중" : AppInfo.Show(GateBy) + "에서 말하는 중") + (ducked > 0 ? " · 앱 " + ducked + "개를 줄이고 있어요" : "")
+                          : "소리가 나기를 기다리는 중");
             int leveled = State.Values.Count(st => Math.Abs(st.AgcGain) >= 0.3);
-            if (S.AgcEnabled) parts.Add(leveled > 0 ? "앱 " + leveled + "개의 크기를 맞추는 중" : "소리가 나는 앱의 크기를 맞춥니다");
+            if (S.AgcEnabled && !latched) parts.Add(leveled > 0 ? "앱 " + leveled + "개의 크기를 맞추는 중" : "소리가 나는 앱의 크기를 맞춥니다");
             if (MasterBoost > 0.05) parts.Add("Windows 전체 볼륨 +" + MasterBoost.ToString("F1", CultureInfo.InvariantCulture) + " dB");
             SetStatus(string.Join(" · ", parts));
         }
@@ -1471,6 +1555,7 @@ namespace SoundBalancer
         {
             FinishGlides();
             ReleaseMaster();
+            RestoreMasters();
             PutBackAll(false);
             OriginalVolumes.Clear();
             lastSet.Clear();
@@ -1484,6 +1569,7 @@ namespace SoundBalancer
         {
             FinishGlides();
             ReleaseMaster();
+            RestoreMasters();
             TriggerBoost = 0.0;
             PutBackAll(true);
             OriginalVolumes.Clear();

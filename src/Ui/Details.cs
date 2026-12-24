@@ -11,14 +11,24 @@ namespace SoundBalancer
     partial class MainForm
     {
         bool detailsOpen;
+        VBox details;
+
+        void ToggleDetails()
+        {
+            detailsOpen = !detailsOpen;
+            BuildBody();
+            if (details != null) body.ScrollTo(details);
+        }
 
         static readonly string[] CurveNames = { "일정하게", "빠르게 시작해서 천천히 끝", "천천히 시작해서 빠르게 끝", "시작과 끝 모두 부드럽게" };   // order of AppInfo.Curves
 
         void BuildDetails(bool duck)
         {
-            var box = body.Content.Add(new VBox(Theme.Bg) { BorderColor = Theme.Bg, Padding = Ui.P(14, 6, 14, 10) }, Ui.P(0, 16, 0, 0));
-            box.Add(new FlatButton((detailsOpen ? "▾" : "▸") + "  자세한 설정", () => { detailsOpen = !detailsOpen; Rebuild(); }, "ghost", Theme.F(11, true), 4, 7, Theme.Bg), default(Padding), false);
+            detailsButton.SetKind("ghost", detailsOpen ? "자세한 설정 닫기" : "자세한 설정 열기");
+            details = null;
             if (!detailsOpen) return;
+            var box = details = Card("자세한 설정", null);
+            box.Padding = Ui.P(12, 10, 12, 10);
 
             if (duck) DuckDetails(box); else NormDetails(box);
 
@@ -102,6 +112,7 @@ namespace SoundBalancer
             });
             volume = Number(box, "정한 음량", S.RestoreVolume, 0, 100, 1, "%", v => S.RestoreVolume = v);
             volume.Enabled = S.RestoreMode == "fixed";
+            if (S.AgcEnabled) Hint(box, "'소리 크기 맞추기'가 맡은 앱은 정한 음량이 아니라 맞춘 크기로 돌아갑니다. 정한 음량을 쓰려면 그 탭에서 앱을 끄세요.");
             if (S.ActiveStyle != "comp") return;
             Section(box, "이 아래로는 줄이지 않기");
             Hint(box, "아무리 큰 소리여도 원래 음량의 이 % 아래로는 내리지 않습니다. 0이면 제한이 없습니다.");

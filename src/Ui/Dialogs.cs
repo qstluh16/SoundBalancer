@@ -113,6 +113,8 @@ namespace SoundBalancer
             if (!E.Running) E.ScanSessions();       // learn our own mixer volume so readings can be corrected
             var t = E.MakeCapture(pid);
             temp = t;
+            var capture2 = t as LoudnessCapture;
+            if (capture2 != null) capture2.WaitStarted();
             return () => E.ReadLevel(t);
         }
 

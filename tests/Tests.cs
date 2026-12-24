@@ -157,8 +157,9 @@ namespace SoundBalancer.Tests
         public string DeviceId { get { return "dev"; } }
         public double MinDb { get { return -96.0; } }
         public double MaxDb { get { return 0.0; } }
-        public double GetDb() { return Db; }
-        public void SetDb(double value) { Db = Math.Max(MinDb, Math.Min(MaxDb, value)); Log.Add(Db); }
+        public bool Broken;
+        public double GetDb() { if (Broken) throw new InvalidOperationException("device invalidated"); return Db; }
+        public void SetDb(double value) { if (Broken) throw new InvalidOperationException("device invalidated"); Db = Math.Max(MinDb, Math.Min(MaxDb, value)); Log.Add(Db); }
     }
 
     class Harness : AudioEngine
@@ -195,7 +196,15 @@ namespace SoundBalancer.Tests
         }
 
         public override double Now() { return ClockF.T; }
-        public override IMasterVolume MasterFactory() { return FakeMasterVol; }
+        public bool Unplugged;       // the output device is gone: opening it, and the object already open, fail
+        public int MasterOpens;
+        public override IMasterVolume MasterFactory()
+        {
+            MasterOpens++;
+            if (Unplugged) throw new InvalidOperationException("no device");
+            return FakeMasterVol;
+        }
+        public override IMasterVolume OpenMaster(string id) { if (id != "dev") throw new InvalidOperationException("other device"); return MasterFactory(); }
         public override ISessionScanner GetScanner() { return Scanner; }
         protected override object Schedule(int ms, Action action)
         {
@@ -278,6 +287,9 @@ namespace SoundBalancer.Tests
     // ── fakes for the session list (managed stand-ins for the Core Audio objects) ──
     class RealSync : AudioEngine {
       public override ILevelSource MakeCapture(int pid) { return new FakeTrigger(-20); }
+    }
+    class NeverStarts : AudioEngine {
+      public override ILevelSource MakeCapture(int pid) { return new LoudnessCapture(pid, "lufs"); }     // dead before it ever ran
     }
     class FEnum : IAudioSessionEnumerator { public FCtl C; public void GetCount(out int n){n=1;} public void GetSession(int i,out IAudioSessionControl2 s){s=C;} }
     class FMgr : IAudioSessionManager2 { public bool Fail; public FCtl C=new FCtl();
@@ -1902,6 +1914,134 @@ namespace SoundBalancer.Tests
                 System.Threading.Thread.Sleep(3200);       // the next device refresh
                 A.Eq(list(a), 1, "one failure");
                 A.Eq(list(b), 1, "service restart");
+            });
+
+            // ── 1.6.0 ──
+            Func<Action<Harness>, Harness> raisedThenGone = before =>
+            {
+                var h = mb(true).Item1;
+                h.Run(45);
+                A.Near(h.FakeMasterVol.Db, -10.0, 0.3, "raised");
+                h.FakeMasterVol.Broken = h.Unplugged = true;
+                h.Run(1);
+                before(h);
+                h.FakeMasterVol.Broken = h.Unplugged = false;
+                return h;
+            };
+            T("raised master: headphones unplugged and plugged back in", () =>
+            {
+                var h = raisedThenGone(x => { });
+                h.End();
+                A.Near(h.FakeMasterVol.Db, -20.0, 0.01, "stopped right after");
+                h = raisedThenGone(x => { });
+                h.Run(45);
+                A.Near(h.MasterBaseDb.Value, -20.0, 0.01, "still the user's volume");
+                A.Near(h.FakeMasterVol.Db, -10.0, 0.3, "raised from there again");
+                h.End();
+                A.Near(h.FakeMasterVol.Db, -20.0, 0.01, "stopped later");
+            });
+            T("raised master: stopped while unplugged, put back at the next start, once", () =>
+            {
+                raisedThenGone(x => x.End());
+                var h = new Harness(null, false);
+                h.Unplugged = true; h.RecoverInterruptedVolumes();
+                A.Eq(Config.LoadJournal(h.RegPath).Count, 1, "device not here yet: kept");
+                h = new Harness(null, false);
+                h.FakeMasterVol.Db = -10; h.RecoverInterruptedVolumes();
+                A.Near(h.FakeMasterVol.Db, -20.0, 0.01);
+                A.Eq(Config.LoadJournal(h.RegPath).Count, 0, "done");
+            });
+            T("no output device: a quiet retry, not 20 a second", () =>
+            {
+                var h = mb(true).Item1;
+                h.Unplugged = true;
+                h.Run(30);
+                A.True(h.MasterOpens <= 16, h.MasterOpens + " tries");
+                A.Eq(h.DiagnosticLines.Count(l => l.Contains("MASTER_FAIL")), 1);
+            });
+            foreach (string where in new[] { "dev", "headset" })
+            {
+                string device = where;
+                T("raised master does not make a trigger app read louder [" + device + "]", () =>
+                {
+                    var h = mb(true).Item1;
+                    h.S.ActiveEnabled = true; h.S.ActiveStyle = "duck";
+                    var trig = h.Discord(-36, -60);
+                    FakeMeter m;
+                    var own = h.AddApp("Discord.exe", 9, out m, 1.0, -60);
+                    h.S.TargetApps.Add(new TargetCfg { Name = "Discord.exe", AgcOn = false, ActiveOn = false });
+                    h.Scanner.Sessions.Last().Device = device; h.ProtectedPids = new HashSet<int> { 9 };
+                    h.Run(45);
+                    A.Near(h.MasterBoost, 10, 0.3);
+                    trig.Level = -42 + 20 * Math.Log10(own.V);       // what a capture of it reads
+                    h.Run(1);
+                    A.Near(h.GateLevel, -42, 0.3, "its own level");
+                    A.False(h.GateOn);
+                });
+            }
+            T("volume % without normalize: nothing to wiggle for", () =>
+            {
+                var h = new Harness(s => { s.ActiveEnabled = true; s.ActiveStyle = "duck"; s.SmoothVolume = false; });
+                h.ProbeEnabled = true; h.MeterWindowS = 0.1;
+                h.Target("Music.exe", t => { t.ActiveOn = true; t.ActivePercent = 30; });
+                var v = h.AddApp("Music.exe", 7, 1.0, -20);
+                h.Discord();
+                h.Run(10);
+                A.Eq(v.Log.Count, 1, "volume untouched");
+            });
+            T("an app just started has a name", () =>
+            {
+                System.Threading.Thread.Sleep(250);
+                Processes.Name(AppInfo.OwnPid, 0.0);
+                using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ping", "-n 5 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true }))
+                {
+                    string name = Processes.Name(p.Id, 0.5);
+                    p.Kill();
+                    A.Eq(AppInfo.Fold(name), "ping.exe");
+                }
+            });
+            T("a session that could not be read at first is asked again", () =>
+            {
+                var w = watch(new FEn());
+                int asked = 0;
+                Func<int> ask = () => w.Refresh((ctl, sid, dev) => ++asked < 3 ? null : new SessionEntry { Pid = 5, Name = "g" }).Count;
+                System.Threading.Thread.Sleep(100);
+                int found = 0;
+                for (int i = 0; i < 5; i++) found = ask();
+                A.Eq(found, 1);
+            });
+            T("idle apps are not listened to, and are the moment they play", () =>
+            {
+                var e = new RealSync();
+                e.InitEngine(Config.Sanitize(null), Harness.TestKey);
+                var s = new SessionEntry { Pid = 5, Ncf = "g.exe", Ctl = new FCtl(), Active = false, ActiveAt = -100 };
+                e.SessionCache.Add(s);
+                var wanted = new HashSet<string> { "g.exe" };
+                e.SyncSelfCaptures(wanted); A.Eq(e.SelfCaptures.Count, 0, "idle");
+                s.Active = true; e.SyncSelfCaptures(wanted); A.Eq(e.SelfCaptures.Count, 1, "playing");
+                s.Active = false; s.ActiveAt = e.Now(); e.SyncSelfCaptures(wanted); A.Eq(e.SelfCaptures.Count, 1, "a short pause");
+                s.ActiveAt = e.Now() - 11; e.SyncSelfCaptures(wanted); A.Eq(e.SelfCaptures.Count, 0, "stopped");
+            });
+            T("a capture that cannot start: said so, retried later", () =>
+            {
+                var e = new NeverStarts();
+                e.InitEngine(Config.Sanitize(null), Harness.TestKey);
+                e.SessionCache.Add(new SessionEntry { Pid = 5, Ncf = "g.exe" });
+                var wanted = new HashSet<string> { "g.exe" };
+                e.SyncSelfCaptures(wanted); e.SyncSelfCaptures(wanted);
+                A.True(e.Unheard("g.exe"), "said so");
+                A.Eq(e.SelfCaptures.Count, 0, "waits before the next try");
+            });
+            T("starting a capture does not hold up the window", () =>
+            {
+                var e = new AudioEngine();
+                e.InitEngine(Config.Sanitize(null), Harness.TestKey);
+                e.SessionCache.Add(new SessionEntry { Pid = AppInfo.OwnPid, Ncf = "g.exe" });
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                e.SyncSelfCaptures(new HashSet<string> { "g.exe" });
+                long ms = clock.ElapsedMilliseconds;
+                e.StopAllCaptures();
+                A.Less(ms, 100, "ms");
             });
 
             int failed = 0;

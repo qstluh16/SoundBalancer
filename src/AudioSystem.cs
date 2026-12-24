@@ -50,6 +50,9 @@ namespace SoundBalancer
         public string Sid = "", Device = "", Name = "", Ncf = "", Persistent = "";
         public int Pid;
         public bool Skip, Own;
+        public int Tries;                  // skipped because it could not be read yet: asked again this often
+        public bool Active = true;         // Windows says a sound stream is running
+        public double ActiveAt;
         public IVolume Vol;
         public IAudioMeterInformation Meter;
     }
@@ -67,6 +70,7 @@ namespace SoundBalancer
         public SimpleVolume(ISimpleAudioVolume v) { this.v = v; }
         public float Get() { float f; v.GetMasterVolume(out f); return f; }
         public void Set(float value) { v.SetMasterVolume(value, IntPtr.Zero); }
+        public bool Muted { get { bool m; v.GetMute(out m); return m; } }
     }
 
     static class Clock
@@ -84,7 +88,7 @@ namespace SoundBalancer
         static Thread thread;
         static readonly object gate = new object();
 
-        public static void Run(Action action)
+        public static void Run(Action action, bool wait = false)
         {
             lock (gate)
             {
@@ -97,7 +101,7 @@ namespace SoundBalancer
             }
             var done = new ManualResetEventSlim();
             queue.Add(() => { try { action(); } catch { } finally { done.Set(); } });
-            done.Wait(3000);
+            if (wait) done.Wait(3000);      // only on the way out: a slow device must not freeze the window
         }
 
         static void Loop()
@@ -203,21 +207,24 @@ namespace SoundBalancer
                 manager.RegisterSessionNotification(notifier);
                 record.MtaManager = manager;
                 record.Notifier = notifier;
+                Dirty = true;                                  // sessions opened before this was in place
                 Native.Release(device);
                 Native.Release(en);
             });
         }
 
-        void Forget(string deviceId)
+        void Forget(string deviceId, bool wait = false)
         {
             DeviceRecord record;
             if (!devices.TryGetValue(deviceId, out record)) return;
             devices.Remove(deviceId);
-            if (record.MtaManager != null)
+            // (after its registration, which may still be waiting in the same queue)
+            MtaWorker.Run(() =>
             {
-                var r = record;
-                MtaWorker.Run(() => { r.MtaManager.UnregisterSessionNotification(r.Notifier); Native.Release(r.MtaManager); });
-            }
+                if (record.MtaManager == null) return;
+                record.MtaManager.UnregisterSessionNotification(record.Notifier);
+                Native.Release(record.MtaManager);
+            }, wait);
             Native.Release(record.Manager);
             foreach (string sid in entries.Where(e => e.Value.Device == deviceId).Select(e => e.Key).ToList())
                 entries.Remove(sid);
@@ -281,23 +288,44 @@ namespace SoundBalancer
                     Native.Release(sessions);
                 }
                 foreach (string sid in entries.Keys.Where(k => !seen.Contains(k)).ToList()) entries.Remove(sid);
+                foreach (var e in entries.Values) { try { Look(e, now); } catch { } }
             }
             else
             {
                 foreach (var pair in entries.ToList())
                 {
                     bool expired;
-                    try { int state; pair.Value.Ctl.GetState(out state); expired = state == 2; }
+                    try { expired = Look(pair.Value, now) == 2; }
                     catch { expired = true; Dirty = true; }    // not a normal close: list again
                     if (expired) entries.Remove(pair.Key);
+                    else if (pair.Value.Skip && pair.Value.Tries++ < 10)
+                    {
+                        // an app that only just started had no readable name yet; it used to be ignored for good
+                        SessionEntry again = null;
+                        try { again = makeEntry(pair.Value.Ctl, pair.Key, pair.Value.Device); } catch { }
+                        if (again == null) continue;
+                        again.Ctl = pair.Value.Ctl;
+                        again.Sid = pair.Key;
+                        again.Device = pair.Value.Device;
+                        entries[pair.Key] = again;
+                    }
                 }
             }
             return entries.Values.Where(e => !e.Skip).ToList();
         }
 
+        static int Look(SessionEntry e, double now)
+        {
+            int state;
+            e.Ctl.GetState(out state);
+            e.Active = state == 1;
+            if (e.Active) e.ActiveAt = now;
+            return state;
+        }
+
         public void Close()
         {
-            foreach (string id in devices.Keys.ToList()) Forget(id);
+            foreach (string id in devices.Keys.ToList()) Forget(id, true);
         }
     }
 
@@ -375,11 +403,13 @@ namespace SoundBalancer
         public double MinDb { get; private set; }
         public double MaxDb { get; private set; }
 
-        public MasterVolume()
+        /// <summary>The default output, or the one with this id.</summary>
+        public MasterVolume(string id = null)
         {
             var en = Native.CreateEnumerator();
             IMMDevice device;
-            en.GetDefaultAudioEndpoint(0, 1, out device);       // eRender, eMultimedia
+            if (id == null) en.GetDefaultAudioEndpoint(0, 1, out device);       // eRender, eMultimedia
+            else en.GetDevice(id, out device);
             DeviceId = Native.DeviceId(device);
             Guid iid = Native.IID_IAudioEndpointVolume;
             object obj;
@@ -401,6 +431,7 @@ namespace SoundBalancer
         const double DeviceRefreshS = 3.0;
         public readonly SessionWatcher Watcher = new SessionWatcher(0);
         public double? OwnVolume { get; private set; }
+        public bool OwnMuted { get; private set; }
         public string DefaultDevice { get; private set; }
         double defaultAt = -1e9;
 
@@ -426,15 +457,17 @@ namespace SoundBalancer
             double now = Clock.Now;
             var result = new List<SessionEntry>();
             double? own = null;
+            bool muted = false;
             foreach (var e in Watcher.Refresh(MakeEntry))
             {
                 if (e.Own)
                 {
-                    try { float v = e.Vol.Get(); own = own.HasValue ? Math.Min(own.Value, v) : v; } catch { }
+                    try { float v = e.Vol.Get(); own = own.HasValue ? Math.Min(own.Value, v) : v; muted |= ((SimpleVolume)e.Vol).Muted; } catch { }
                 }
                 else result.Add(e);
             }
             OwnVolume = own;
+            OwnMuted = muted;
             if (now - defaultAt >= DeviceRefreshS && Watcher.Enumerator != null)
             {
                 defaultAt = now;
@@ -498,7 +531,9 @@ namespace SoundBalancer
             double now = Clock.Now;
             if (now - snapshotAt < ttlS && snapshot.TryGetValue(pid, out info)) return info.Name;
             if (now - snapshotAt > 0.2) Refresh();
-            return snapshot.TryGetValue(pid, out info) ? info.Name : null;
+            if (snapshot.TryGetValue(pid, out info)) return info.Name;
+            string path = ExePath(pid);         // started after a snapshot this fresh
+            return path != null ? System.IO.Path.GetFileName(path) : null;
         }
 
         public static bool PidAlive(int pid, string name)

@@ -15,6 +15,7 @@ namespace SoundBalancer
         public static Color Bg, Surface, Border, Line, Ink, Muted, Faint, Disabled;
         public static Color Accent, AccentHover, AccentSoft, AccentSoftHover, OnAccent;      // OnAccent: text on an accent fill
         public static Color Level, CutDark, CutLight;      // sound left, and the sound taken off
+        public static Color BoxLine, Amber;      // the frame around a box; "reducing now"
         public static Color Danger, Warn, Track, WarnSoft, Fill, FillHover, RemoveHover, Field, FieldOff;     // Field: boxes to type or choose in
         public static bool Dark { get; private set; }
 
@@ -30,6 +31,7 @@ namespace SoundBalancer
             Accent = c("#0E7A41", "#4CC98A"); AccentHover = c("#0B6335", "#6AD7A0"); AccentSoft = c("#EAF6EF", "#1C3327"); AccentSoftHover = c("#D5ECDF", "#264635");
             OnAccent = c("#FFFFFF", "#0B1F14");
             Level = c("#12924F", "#2FB372"); CutDark = c("#8FD0AB", "#47866A"); CutLight = c("#C9EAD6", "#294D3B");
+            BoxLine = c("#BCC8C1", "#4A544E"); Amber = c("#B87414", "#E09A35");
             Danger = c("#A3241A", "#FF8F84"); Warn = c("#9A5B00", "#F0B35A");
             Track = c("#E1E7E4", "#39413D"); WarnSoft = c("#FFF4E5", "#3A2E17");
             Fill = c("#E8ECEA", "#2D3430"); FillHover = c("#D9DFDC", "#3B443F"); RemoveHover = c("#FBE3E0", "#4C2723");
@@ -494,6 +496,7 @@ namespace SoundBalancer
         }
 
         public int Offset { get { return offset; } }
+        public void ScrollTo(Control c) { ScrollBy(c.Top - offset); }
         public void ScrollTop() { offset = 0; Content.Top = 0; bar.Value = 0; bar.Invalidate(); }
     }
 
@@ -576,27 +579,77 @@ namespace SoundBalancer
         protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
     }
 
-    class FlatButton : Control, IMeasurable
+    /// <summary>Something to click: also reached with Tab and pressed with Space or Enter.</summary>
+    abstract class Press : Control
+    {
+        protected Press()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            Cursor = Cursors.Hand;
+        }
+
+        protected abstract void Pressed();
+        protected virtual bool On { get { return false; } }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left && Enabled && ClientRectangle.Contains(e.Location)) Pressed();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyData != Keys.Space && e.KeyData != Keys.Enter) return;
+            e.Handled = e.SuppressKeyPress = true;
+            Pressed();
+        }
+
+        /// <summary>The ring that shows where the keyboard is.</summary>
+        protected void Ring(Graphics g)
+        {
+            if (!Focused || !ShowFocusCues) return;
+            using (var pen = new Pen(Theme.Ink, Math.Max(1, Theme.Px(1.5))) { Alignment = PenAlignment.Inset })
+            using (var path = Theme.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), Theme.Px(6))) g.DrawPath(pen, path);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnChangeUICues(UICuesEventArgs e) { base.OnChangeUICues(e); Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+        protected override AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+
+        class Acc : ControlAccessibleObject
+        {
+            readonly Press press;
+            public Acc(Press press) : base(press) { this.press = press; }
+            public override AccessibleStates State { get { return base.State | (press.On ? AccessibleStates.Checked : AccessibleStates.None); } }
+            public override string DefaultAction { get { return "누르기"; } }
+            public override void DoDefaultAction() { if (press.Enabled) press.Pressed(); }
+        }
+    }
+
+    class FlatButton : Press, IMeasurable
     {
         static Dictionary<string, Color[]> Kinds { get { return new Dictionary<string, Color[]> {
             { "primary", new[] { Theme.Accent, Theme.OnAccent, Theme.AccentHover } },
             { "remove", new[] { Theme.Surface, Theme.Muted, Theme.RemoveHover } },
+            { "line", new[] { Theme.Field, Theme.Ink, Theme.FillHover } },
             { "secondary", new[] { Theme.Fill, Theme.Ink, Theme.FillHover } },
             { "soft", new[] { Theme.AccentSoft, Theme.Accent, Theme.AccentSoftHover } },
             { "ghost", new[] { Theme.Surface, Theme.Accent, Theme.Fill } } }; } }
         Color bg, fg, hoverBg;
+        bool framed;
         readonly Color? ghostBg;
         bool hover;
         public Action Command;
 
         public FlatButton(string text, Action command, string kind = "secondary", Font font = null, int padx = 14, int pady = 6, Color? ghostBg = null)
         {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             Text = text;
             Command = command;
             Font = font ?? Theme.F(10);
             Padding = new Padding(Theme.Px(padx), Theme.Px(pady), Theme.Px(padx), Theme.Px(pady));
-            Cursor = Cursors.Hand;
             this.ghostBg = ghostBg;
             AccessibleRole = AccessibleRole.PushButton;
             SetKind(kind);
@@ -605,9 +658,10 @@ namespace SoundBalancer
         public void SetKind(string kind, string text = null)
         {
             var c = Kinds[kind];
-            bg = kind == "ghost" && ghostBg.HasValue ? ghostBg.Value : c[0];
+            bg = (kind == "ghost" || kind == "remove") && ghostBg.HasValue ? ghostBg.Value : c[0];
             fg = c[1];
             hoverBg = c[2];
+            framed = kind == "line";
             if (text != null && text != Text) { Text = text; Lay.Request(this); }
             Invalidate();
         }
@@ -626,24 +680,22 @@ namespace SoundBalancer
             Color fill = Enabled ? (hover ? hoverBg : bg) : Color.FromArgb(120, bg);
             using (var brush = new SolidBrush(fill))
             using (var path = Theme.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), Theme.Px(8)))
+            {
                 g.FillPath(brush, path);
+                if (framed) using (var pen = new Pen(Theme.BoxLine)) g.DrawPath(pen, path);
+            }
+            Ring(g);
             TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? fg : Theme.Disabled,
                 TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
 
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); }
-        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Left && Enabled && ClientRectangle.Contains(e.Location) && Command != null) Command();
-        }
+        protected override void Pressed() { if (Command != null) Command(); }
     }
 
     /// <summary>On/off control drawn as a switch (green track, white knob). Same API as a check box.</summary>
-    class Check : Control, IMeasurable
+    class Check : Press, IMeasurable
     {
         bool isChecked;
         public event Action Changed;
@@ -651,12 +703,10 @@ namespace SoundBalancer
 
         public Check(string text, bool value, Font font = null, int boxSize = 16)
         {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             Text = text;
             isChecked = value;
             Font = font ?? Theme.F(10);
             box = Theme.Px(boxSize * 1.3);     // switch height; width is about 1.65x (iOS 51 x 31)
-            Cursor = Cursors.Hand;
             AccessibleRole = AccessibleRole.CheckButton;
         }
 
@@ -667,6 +717,9 @@ namespace SoundBalancer
             get { return isChecked; }
             set { if (value == isChecked) return; isChecked = value; Invalidate(); if (Changed != null) Changed(); }
         }
+
+        /// <summary>Shows a state that came from elsewhere (no Changed).</summary>
+        public void Set(bool value) { if (value != isChecked) { isChecked = value; Invalidate(); } }
 
         public Size MeasureSize(int width)
         {
@@ -692,51 +745,194 @@ namespace SoundBalancer
                 g.FillEllipse(shadow, k.X, k.Y + Math.Max(1, box / 20), k.Width, k.Height);
             using (var brush = new SolidBrush(Enabled ? Color.White : Theme.H("#F7F7F7")))
                 g.FillEllipse(brush, k);
+            Ring(g);
             if (!string.IsNullOrEmpty(Text))
                 TextRenderer.DrawText(g, Text, Font, new Rectangle(SwitchW + Theme.Px(8), 0, Width - SwitchW - Theme.Px(8), Height),
                     Enabled ? Theme.Ink : Theme.Faint, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
         }
 
-        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Left && Enabled && ClientRectangle.Contains(e.Location)) Checked = !Checked;
-        }
+        protected override void Pressed() { Checked = !Checked; }
+        protected override bool On { get { return isChecked; } }
     }
 
-    /// <summary>Half of the tab strip: text, and a line under the chosen one.</summary>
-    class TabButton : Control
+    /// <summary>Half of the tab strip: text with the feature's switch beside it, and a line under the chosen one.</summary>
+    class TabButton : Press
     {
         bool selected;
         public Action Command;
-        public bool Selected { set { selected = value; Invalidate(); } }
+        public readonly Check Use;
+        public bool Selected { get { return selected; } set { selected = value; BackColor = value ? Theme.Surface : Theme.Bg; Invalidate(true); } }
 
-        public TabButton()
+        public TabButton(string text, bool on)
         {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Text = text;
             Font = Theme.F(11, true);
-            Cursor = Cursors.Hand;
             AccessibleRole = AccessibleRole.PageTab;
+            AccessibleName = text;
+            Use = new Check("", on) { AccessibleName = text + " 사용" };
+            Controls.Add(Use);
+        }
+
+        int TextWidth { get { return Lay.Measure(Text, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width; } }
+        int Start { get { return Math.Max(Theme.Px(8), (Width - TextWidth - Theme.Px(8) - Use.Width) / 2); } }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (Use == null) return;
+            Use.Size = Use.MeasureSize(0);
+            Use.Location = new Point(Start + TextWidth + Theme.Px(8), (Height - Use.Height) / 2);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            g.Clear(selected ? Theme.Surface : Theme.Bg);
-            using (var line = new SolidBrush(Theme.Border)) { g.FillRectangle(line, 0, 0, Width, 1); g.FillRectangle(line, 0, Height - 1, Width, 1); }
+            g.Clear(BackColor);
+            using (var line = new SolidBrush(Theme.Border)) g.FillRectangle(line, 0, Height - 1, Width, 1);
             if (selected) using (var b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, 0, Height - Theme.Px(3), Width, Theme.Px(3));
-            TextRenderer.DrawText(g, Text, Font, ClientRectangle, selected ? Theme.Accent : Theme.Muted,
-                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(Start, 0, TextWidth, Height), selected ? Theme.Accent : Theme.Muted,
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
+            Ring(g);
         }
 
-        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+        protected override void Pressed() { if (Command != null) Command(); }
+        protected override bool On { get { return selected; } }
+    }
+
+    /// <summary>A row of choices of which one is picked (-1: none of them). Arrow keys move the choice.</summary>
+    class Segments : Control, IMeasurable
+    {
+        readonly string[] names;
+        readonly Action<int> picked;
+        int index;
+
+        public Segments(string label, string[] names, int index, Action<int> picked)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            this.names = names;
+            this.index = index;
+            this.picked = picked;
+            Font = Theme.F(10);
+            Cursor = Cursors.Hand;
+            AccessibleRole = AccessibleRole.List;
+            AccessibleName = label;
+        }
+
+        public int Index { get { return index; } }
+        int[] Widths() { return names.Select(n => Lay.Measure(n, Theme.F(10, true), Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + Theme.Px(14)).ToArray(); }
+        public Size MeasureSize(int width) { return new Size(width > 0 ? width : Widths().Sum() + 1, Font.Height + Theme.Px(12)); }
+
+        /// <summary>Right edge of every choice; spare width is shared out.</summary>
+        int[] Edges()
+        {
+            var w = Widths();
+            int spare = Math.Max(0, Width - 1 - w.Sum()), x = 0;
+            return w.Select((v, i) => x += v + spare / w.Length + (i < spare % w.Length ? 1 : 0)).ToArray();
+        }
+
+        void Pick(int i)
+        {
+            if (i < 0 || i >= names.Length || i == index) return;
+            index = i;
+            Invalidate();
+            AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
+            picked(i);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Surface);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var edges = Edges();
+            using (var path = Theme.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), Theme.Px(6)))
+            using (var field = new SolidBrush(Theme.Field))
+            using (var accent = new SolidBrush(Theme.Accent))
+            using (var pen = new Pen(Theme.BoxLine))
+            {
+                g.FillPath(field, path);
+                g.SetClip(path);
+                if (index >= 0) { int l = index == 0 ? 0 : edges[index - 1]; g.FillRectangle(accent, l, 0, edges[index] - l + 1, Height); }
+                g.ResetClip();
+                g.DrawPath(pen, path);
+            }
+            for (int i = 0; i < names.Length; i++)
+            {
+                int l = i == 0 ? 0 : edges[i - 1];
+                var r = new Rectangle(l, 0, edges[i] - l, Height);
+                TextRenderer.DrawText(g, names[i], Theme.F(10, i == index), r, !Enabled ? Theme.Disabled : i == index ? Theme.OnAccent : Theme.Ink,
+                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+            if (Focused && ShowFocusCues)
+                using (var pen = new Pen(Theme.Ink, Math.Max(1, Theme.Px(1.5))) { Alignment = PenAlignment.Inset })
+                using (var path = Theme.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), Theme.Px(6))) g.DrawPath(pen, path);
+        }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location) && Command != null) Command();
+            if (e.Button == MouseButtons.Left && ClientRectangle.Contains(e.Location)) Pick(Array.FindIndex(Edges(), x => e.X < x));
+        }
+
+        protected override bool IsInputKey(Keys k) { return k == Keys.Left || k == Keys.Right || base.IsInputKey(k); }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Left) Pick(Math.Max(0, index - 1));
+            else if (e.KeyCode == Keys.Right) Pick(index + 1);
+        }
+
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+        protected override AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+
+        class Acc : ControlAccessibleObject
+        {
+            readonly Segments s;
+            public Acc(Segments s) : base(s) { this.s = s; }
+            public override string Value { get { return s.index < 0 ? "" : s.names[s.index]; } set { s.Pick(Array.IndexOf(s.names, value)); } }
+        }
+    }
+
+    /// <summary>A small filled circle.</summary>
+    class Dot : Control
+    {
+        public Dot()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            Size = new Size(Theme.Px(10), Theme.Px(10));
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var b = new SolidBrush(ForeColor)) e.Graphics.FillEllipse(b, 0, 0, Width - 1, Height - 1);
+        }
+    }
+
+    /// <summary>One line that says what is going on now, coloured by it.</summary>
+    class StatusStrip2 : HBox
+    {
+        readonly Dot dot;
+        readonly Txt text;
+        int kind = -1;
+        public StatusStrip2(double side) : base(Theme.Fill)
+        {
+            Padding = Ui.P(side, 9, side, 10);
+            dot = Left(new Dot());
+            text = Fill(new Txt(" ", Theme.F(10.5f, true), Theme.Ink, Theme.Fill, true), Ui.P(10, 0, 0, 0));
+        }
+        public string Line { get { return text.Text; } }
+        /// <summary>kind 0: off, 1: on, 2: reducing now.</summary>
+        public void Set(string line, int now)
+        {
+            text.Set(line, Theme.Ink);
+            if (now == kind) return;
+            kind = now;
+            BackColor = dot.BackColor = text.BackColor = now == 0 ? Theme.Fill : Theme.AccentSoft;
+            dot.ForeColor = now == 0 ? Theme.Faint : now == 1 ? Theme.Accent : Theme.Amber;
+            Invalidate(true);
         }
     }
 
@@ -748,7 +944,6 @@ namespace SoundBalancer
         readonly Action<double> onChange;      // null: a plain meter
         readonly bool handle;
         bool dragging;
-        string drawn;
 
         public LevelBar(string name, Color bg, double? value = null, Action<double> onChange = null)
         {
@@ -780,15 +975,17 @@ namespace SoundBalancer
         /// <summary>The level heard before our change and the level left after it.</summary>
         public void Show(double heardDb, double leftDb)
         {
-            string key = Math.Round(heardDb * 5) + "|" + Math.Round(leftDb * 5);    // redraw only for a fifth of a dB
-            if (key == drawn) return;
-            drawn = key;
+            if (Math.Abs(heardDb - heard) < 0.4 && Math.Abs(leftDb - left) < 0.4) return;
+            int lo = X(Math.Min(heard, left)), hi = X(Math.Max(heard, left));
             heard = heardDb;
             left = leftDb;
-            Invalidate();
+            int lo2 = X(Math.Min(heard, left)), hi2 = X(Math.Max(heard, left));
+            // only the part that changed is drawn anew
+            int from = lo != lo2 ? Math.Min(lo, lo2) : Math.Min(hi, hi2), to = hi != hi2 ? Math.Max(hi, hi2) : Math.Max(lo, lo2);
+            Invalidate(new Rectangle(from - 2, 0, to - from + 4, Height));
         }
 
-        int Pad { get { return Theme.Px(8); } }
+        const int Pad = 0;
         int X(double db) { return Pad + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, (db - AppInfo.MeterFloorDb) / -AppInfo.MeterFloorDb)) * (Width - 2 * Pad)); }
         Color Dim(Color c) { return Enabled ? c : Color.FromArgb((c.R * 2 + BackColor.R * 3) / 5, (c.G * 2 + BackColor.G * 3) / 5, (c.B * 2 + BackColor.B * 3) / 5); }
 
@@ -819,11 +1016,11 @@ namespace SoundBalancer
             }
             if (handle)
             {
-                int w = Theme.Px(12), x = X(value) - w / 2, m = Theme.Px(4);
+                int w = Theme.Px(12), x = Math.Max(0, Math.Min(Width - 1 - w, X(value) - w / 2)), m = Theme.Px(4);
                 var knob = new Rectangle(x, m, w, Height - 1 - 2 * m);
                 using (var white = new SolidBrush(BackColor)) using (var p = Theme.Rounded(Rectangle.Inflate(knob, Theme.Px(2), Theme.Px(2)), Theme.Px(7))) g.FillPath(white, p);
                 using (var ink = new SolidBrush(Dim(Theme.Ink))) using (var p = Theme.Rounded(knob, Theme.Px(5))) g.FillPath(ink, p);
-                using (var grip = new Pen(BackColor, Math.Max(1, Theme.Px(1.5)))) g.DrawLine(grip, X(value), knob.Y + Theme.Px(8), X(value), knob.Bottom - Theme.Px(8));
+                using (var grip = new Pen(BackColor, Math.Max(1, Theme.Px(1.5)))) g.DrawLine(grip, x + w / 2, knob.Y + Theme.Px(8), x + w / 2, knob.Bottom - Theme.Px(8));
             }
             if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle);
         }

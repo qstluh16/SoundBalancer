@@ -164,12 +164,23 @@ namespace SoundBalancer
 
         public bool IsProcess { get { return true; } }
 
-        public void Start(int timeoutMs = 3000)
+        volatile bool started;
+        double beganAt;
+        public bool Started { get { return started; } }
+        public string Error { get { return error ?? "no answer from Windows"; } }
+
+        /// <summary>Starts without waiting: Alive turns false when it did not work.</summary>
+        public void Begin()
         {
             if (thread != null) throw new InvalidOperationException("already capturing");
+            beganAt = Clock.Now;
             thread = new Thread(Run) { IsBackground = true, Name = "lufs-" + pid };
             thread.SetApartmentState(ApartmentState.MTA);
             thread.Start();
+        }
+
+        public void WaitStarted(int timeoutMs = 3000)
+        {
             if (!ready.WaitOne(timeoutMs))
             {
                 stop = true;
@@ -177,7 +188,6 @@ namespace SoundBalancer
             }
             if (error != null)
             {
-                thread.Join(1000);
                 throw new Exception(error);
             }
         }
@@ -189,7 +199,7 @@ namespace SoundBalancer
             thread = null;
         }
 
-        public bool Alive { get { var t = thread; return t != null && t.IsAlive; } }
+        public bool Alive { get { var t = thread; return t != null && t.IsAlive && (started || Clock.Now - beganAt < 5.0); } }
 
         double? Energy()
         {
@@ -284,6 +294,7 @@ namespace SoundBalancer
                     client.GetService(ref iid, out service);
                     capture = (IAudioCaptureClient)service;
                     client.Start();
+                    started = true;
                 }
                 catch (Exception e)
                 {
