@@ -27,9 +27,7 @@ if ($Tests) {
 
 if ($ui) {
     # csc mangles non-ASCII output names, so build under an ASCII name and rename
-    # the app name is read from Config.cs (this script is not saved with a BOM, so Windows PowerShell can't hold Korean literals)
-    $appName = (Select-String -Path (Join-Path $src "Config.cs") -Encoding UTF8 -Pattern 'const string Name = "([^"]+)"').Matches[0].Groups[1].Value
-    $exe = Join-Path $dist ("$appName v$version.exe")
+    $exe = Join-Path $dist ("Sound Balancer v$version.exe")
     $tmp = Join-Path $dist "SoundBalancer.build.exe"
     $icon = Join-Path $here "app_icon.ico"
     & $csc @common /target:winexe "/out:$tmp" "/win32icon:$icon" "/resource:$icon,app.ico" "/win32manifest:$(Join-Path $here 'app.manifest')" @core @ui

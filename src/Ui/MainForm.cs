@@ -250,7 +250,7 @@ namespace SoundBalancer
                 TriggerRow(from, S.TriggerApps.FirstOrDefault(t => t.Name == AppInfo.MicName) ??
                            new TriggerCfg { Name = AppInfo.MicName, Threshold = AppInfo.DefaultMicThreshold, On = false });
             }
-            var to = Card(duck ? "이 앱들을 줄이기" : "이 앱들을 같은 크기로 맞추기", () => AddTargets(duck));
+            var to = Card(duck ? "이 앱들을 줄이기" : "앱마다 목표 크기에 맞추기", () => AddTargets(duck));
             foreach (var t in Listed(duck)) TargetRow(to, t, duck);
             TargetRow(to, S.DefaultTarget, duck);
             BuildDetails(duck);
