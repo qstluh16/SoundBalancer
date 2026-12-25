@@ -1726,7 +1726,7 @@ namespace SoundBalancer.Tests
                 A.True(muted <= 2, "muted warning logged " + muted + " times");
             });
 
-            // ── 1.2.4 ──
+            // ── 1.2.3 ──
             T("removing every trigger app survives a restart", () =>
             {
                 var s = Config.Sanitize(null);
@@ -1846,7 +1846,7 @@ namespace SoundBalancer.Tests
                 h.ProtectedPids.Clear(); h.Run(60);
                 A.True(h.S.FaderCheckedApps.Contains("browser.exe"), "checked once adjusted");
             });
-            // ── 1.4.0 ──
+            // ── 1.3.0 ──
             T("size-proportional is the default only for a first start", () =>
             {
                 A.Eq(Config.Sanitize(null).ActiveStyle, "comp");
@@ -1916,10 +1916,10 @@ namespace SoundBalancer.Tests
                 A.Eq(list(b), 1, "service restart");
             });
 
-            // ── 1.6.2 ──
+            // ── 1.5.2 ──
             T("every file name this program ever had counts as itself", () =>
             {
-                foreach (string n in new[] { "Sound Balancer v1.6.1.exe", "Sound.Balancer.v1.6.1.exe", "SoundBalancer-v1.6.0.exe", "사운드 밸런서 v1.5.0.exe",
+                foreach (string n in new[] { "Sound Balancer v1.5.1.exe", "Sound.Balancer.v1.5.1.exe", "SoundBalancer-v1.5.0.exe", "사운드 밸런서 v1.4.0.exe",
                                              "사운드 밸런서.exe", "sound_balancer.exe", "audio_ducker.exe", "오디오 더킹 v2.exe" })
                     A.True(AppInfo.IsSelfApp(AppInfo.Fold(n)), n);
                 foreach (string n in new[] { "Discord.exe", "SoundVolumeView.exe", "Sound Recorder.exe" }) A.False(AppInfo.IsSelfApp(AppInfo.Fold(n)), n);
@@ -1933,7 +1933,7 @@ namespace SoundBalancer.Tests
                 h.Run(3);
                 A.True(h.Statuses.Last().Contains("앱 1개를 줄이고"), h.Statuses.Last());
             });
-            // ── 1.6.0 ──
+            // ── 1.5.0 ──
             Func<Action<Harness>, Harness> raisedThenGone = before =>
             {
                 var h = mb(true).Item1;

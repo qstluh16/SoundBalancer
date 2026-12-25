@@ -343,7 +343,7 @@ namespace SoundBalancer
             if (Has("duck_trigger_boost_db")) s.DuckTriggerBoostDb = ClampI(V("duck_trigger_boost_db"), 0, 12, 0);
             if (Has("agc_master_boost_max_db")) s.AgcMasterBoostMaxDb = ClampI(V("agc_master_boost_max_db"), 0, 40, 20);
             if (Has("agc_release_ms")) s.AgcReleaseMs = ClampI(V("agc_release_ms"), AppInfo.MinReleaseMs, AppInfo.MaxReleaseMs, AppInfo.DefaultReleaseMs);
-            // up to 1.4.4: Windows' scale 2 (375 ms) … 7 (12000 ms), each step twice as long
+            // up to 1.3.3: Windows' scale 2 (375 ms) … 7 (12000 ms), each step twice as long
             else if (Has("agc_release")) s.AgcReleaseMs = 375 << (ClampI(V("agc_release"), 2, 7, 4) - 2);
             if (Has("agc_min_volume")) s.AgcMinVolume = ClampI(V("agc_min_volume"), 0, 100, 5);
             if (Has("agc_gate_db")) s.AgcGateDb = ClampD(V("agc_gate_db"), -60, -20, -50.0);
@@ -368,7 +368,7 @@ namespace SoundBalancer
                 .Distinct().OrderBy(n => n, StringComparer.Ordinal).ToList();
             s.PreFaderApps = AsList(V("prefader_apps")).Select(Str).Where(n => n.Length > 0).Select(AppInfo.Fold).Distinct().ToList();
             s.FaderCheckedApps = AsList(V("fader_checked_apps")).Select(Str).Where(n => n.Length > 0).Select(AppInfo.Fold).Distinct().ToList();
-            s.PreFaderApps.RemoveAll(s.FaderCheckedApps.Contains);   // in both: wrongly flagged after the wiggle passed (≤ 1.2.2)
+            s.PreFaderApps.RemoveAll(s.FaderCheckedApps.Contains);   // in both: wrongly flagged after the wiggle passed (≤ 1.2.1)
 
             var triggers = new List<TriggerCfg>();
             var rawThresholds = new List<object>();
