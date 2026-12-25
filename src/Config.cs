@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.6.0";
+        public const string Version = "1.5.0";
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
