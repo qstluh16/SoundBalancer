@@ -2,7 +2,6 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Linq;
 using System.Windows.Forms;
@@ -114,12 +113,12 @@ namespace SoundBalancer
             tray.Text = AppInfo.Name + " · " + (Paused ? "쉬는 중" : new[] { "꺼짐", "켜짐", "지금 줄이는 중" }[kind]);
         }
 
-        /// <summary>The app's icon with its green tile in grey (off), or with an arrow down on it (reducing now).</summary>
+        /// <summary>The app's icon with its green tile in grey (off) or blue (reducing now).</summary>
         static Icon TrayIcon(int kind)
         {
             var icon = Ui.AppIconAt(SystemInformation.SmallIconSize);
             if (kind == 1) return icon;
-            Color to = Theme.H(kind == 0 ? "#66716A" : "#12924F");
+            Color to = Theme.H(kind == 0 ? "#66716A" : "#2578EB");
             using (icon)
             using (var bitmap = Icon.FromHandle(icon.Handle).ToBitmap())
             {
@@ -127,18 +126,9 @@ namespace SoundBalancer
                     for (int x = 0; x < bitmap.Width; x++)
                     {
                         var p = bitmap.GetPixel(x, y);
-                        double white = kind == 2 ? 0 : Math.Max(0, Math.Min(1, (p.R - 18) / 237.0));      // the tile is #12924F, the drawing white
+                        double white = Math.Max(0, Math.Min(1, (p.R - 18) / 237.0));      // the tile is #12924F, the drawing white
                         Func<int, int> mix = c => (int)(c + (255 - c) * white);
                         bitmap.SetPixel(x, y, Color.FromArgb(p.A, mix(to.R), mix(to.G), mix(to.B)));
-                    }
-                if (kind == 2)
-                    using (var g = Graphics.FromImage(bitmap))
-                    using (var pen = new Pen(Color.White, bitmap.Width / 8f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                    {
-                        float u = bitmap.Width / 16f;
-                        g.SmoothingMode = SmoothingMode.AntiAlias;
-                        g.DrawLine(pen, 8 * u, 3.5f * u, 8 * u, 12 * u);
-                        g.DrawLines(pen, new[] { new PointF(4.5f * u, 8.5f * u), new PointF(8 * u, 12 * u), new PointF(11.5f * u, 8.5f * u) });
                     }
                 return Icon.FromHandle(bitmap.GetHicon());       // three at most, kept
             }
