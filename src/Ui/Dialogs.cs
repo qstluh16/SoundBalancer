@@ -213,7 +213,6 @@ namespace SoundBalancer
             }
         }
     }
-
     static class ExclusionDialogs
     {
         /// <summary>"+ 앱 추가": running apps (those with sound first) and a box for a name that is not listed.
@@ -267,7 +266,7 @@ namespace SoundBalancer
             return choices;
         }
 
-        static BoxDialog ListDialog(Form parent, string title, string hint, int width, int height, out ListBox listing)
+        public static BoxDialog ListDialog(Form parent, string title, string hint, int width, int height, out ListBox listing)
         {
             var dialog = new BoxDialog(title);
             Ui.CenterOn(dialog, parent, Theme.Px(width), Theme.Px(height));
@@ -353,6 +352,40 @@ namespace SoundBalancer
                 }, "primary", null, 20));
                 dialog.Buttons.Right(new FlatButton("취소", dialog.Close, "secondary"), Ui.P(0, 0, 6, 0));
                 dialog.ShowDialog(parent);
+            }
+        }
+
+        /// <summary>What was found out about each app (does its reading follow its volume?), to delete the wrong ones.</summary>
+        public static void OpenVerdicts(MainForm app)
+        {
+            var S = app.S;
+            ListBox listing;
+            using (var dialog = ListDialog(app, "앱마다 알아낸 볼륨 반응", "볼륨을 줄이면 잰 소리도 따라 작아지는지 앱마다 처음 한 번 확인해 둔 결과입니다. 어떤 앱이 이상하게 작거나 크면 " +
+                       "골라서 지우세요. 다음에 소리가 날 때 다시 확인합니다 (1~몇 분, 볼륨이 ±1 dB쯤 흔들립니다).", 760, 520, out listing))
+            {
+                var keys = new List<string>();
+                Action refresh = () =>
+                {
+                    keys.Clear();
+                    keys.AddRange(S.PreFaderApps.OrderBy(k => k, StringComparer.Ordinal).Concat(S.FaderCheckedApps.OrderBy(k => k, StringComparer.Ordinal)));
+                    listing.Items.Clear();
+                    foreach (string k in keys)
+                    {
+                        int bar = k.IndexOf('|');
+                        listing.Items.Add((S.PreFaderApps.Contains(k) ? "그대로인 앱 · " : "따라 작아짐 · ") + (bar < 0 ? k : k.Substring(0, bar) + " — " + k.Substring(bar + 1)));
+                    }
+                };
+                refresh();
+                Action<IEnumerable<string>> forget = list =>
+                {
+                    foreach (string k in list.ToList()) app.E.ForgetVerdict(k);
+                    app.SaveSettings();
+                    refresh();
+                };
+                dialog.Buttons.Left(new FlatButton("선택한 것 지우기", () => forget(listing.SelectedIndices.Cast<int>().Select(i => keys[i])), "soft"));
+                dialog.Buttons.Left(new FlatButton("모두 지우기", () => forget(keys), "secondary"), Ui.P(6, 0, 0, 0));
+                dialog.Buttons.Right(new FlatButton("닫기", dialog.Close, "primary", null, 20));
+                dialog.ShowDialog(app);
             }
         }
 

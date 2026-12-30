@@ -12,10 +12,10 @@ namespace SoundBalancer
 {
     static class Theme
     {
-        public static Color Bg, Surface, Border, Line, Ink, Muted, Faint, Disabled;
+        public static Color Bg, Surface, Side, Border, Line, Ink, Muted, Faint, Disabled;
         public static Color Accent, AccentHover, AccentSoft, AccentSoftHover, OnAccent;      // OnAccent: text on an accent fill
-        public static Color Level, CutDark, CutLight;      // sound left, and the sound taken off
-        public static Color BoxLine, Amber;      // the frame around a box; "reducing now"
+        public static Color Level, OnLevel;      // the green of switches, sliders and chosen items, and text on it
+        public static Color BoxLine;             // the frame around a box
         public static Color Danger, Warn, Track, WarnSoft, Fill, FillHover, RemoveHover, Field, FieldOff;     // Field: boxes to type or choose in
         public static bool Dark { get; private set; }
 
@@ -26,14 +26,14 @@ namespace SoundBalancer
         {
             Dark = dark;
             Func<string, string, Color> c = (light, night) => H(dark ? night : light);
-            Bg = c("#F1F4F2", "#161A18"); Surface = c("#FFFFFF", "#1E2321"); Border = c("#DBE2DE", "#363E39"); Line = c("#E3E9E5", "#2D3430");
+            Bg = c("#F3F5F4", "#1B201D"); Surface = c("#FFFFFF", "#101311"); Side = c("#E9EDEB", "#161A18"); Border = c("#DBE2DE", "#363E39"); Line = c("#E3E9E5", "#2D3430");
             Ink = c("#14201A", "#E6ECE8"); Muted = c("#46534C", "#A9B5AE"); Faint = c("#87938C", "#7C8881"); Disabled = c("#A9B3AD", "#616C65");
-            Accent = c("#0E7A41", "#4CC98A"); AccentHover = c("#0B6335", "#6AD7A0"); AccentSoft = c("#EAF6EF", "#1C3327"); AccentSoftHover = c("#D5ECDF", "#264635");
+            Accent = c("#0E7A41", "#3CCB7F"); AccentHover = c("#0B6335", "#6AD7A0"); AccentSoft = c("#EAF6EF", "#1C3327"); AccentSoftHover = c("#D5ECDF", "#264635");
             OnAccent = c("#FFFFFF", "#0B1F14");
-            Level = c("#12924F", "#2FB372"); CutDark = c("#8FD0AB", "#47866A"); CutLight = c("#C9EAD6", "#294D3B");
-            BoxLine = c("#BCC8C1", "#4A544E"); Amber = c("#B87414", "#E09A35");
+            Level = H("#3CCB7F"); OnLevel = H("#07130C");
+            BoxLine = c("#BCC8C1", "#4A544E");
             Danger = c("#A3241A", "#FF8F84"); Warn = c("#9A5B00", "#F0B35A");
-            Track = c("#E1E7E4", "#39413D"); WarnSoft = c("#FFF4E5", "#3A2E17");
+            Track = c("#DDE3E0", "#2A302C"); WarnSoft = c("#FFF4E5", "#3A2E17");
             Fill = c("#E8ECEA", "#2D3430"); FillHover = c("#D9DFDC", "#3B443F"); RemoveHover = c("#FBE3E0", "#4C2723");
             Field = c("#FFFFFF", "#272D2A"); FieldOff = c("#F2F4F7", "#222725");
         }
@@ -65,7 +65,7 @@ namespace SoundBalancer
             using (var pen = new Pen(enabled ? Muted : Disabled, Math.Max(1.5f, Px(1.5)))) g.DrawLines(pen, new[] { new Point(x - w, y - h), new Point(x, y + h), new Point(x + w, y - h) });
         }
 
-        public const int CardRadius = 8;
+        public const int CardRadius = 14;
         public const string FontName = "Malgun Gothic";
         public static float Scale = 1f;
         static readonly Dictionary<string, Font> fonts = new Dictionary<string, Font>();
@@ -496,7 +496,6 @@ namespace SoundBalancer
         }
 
         public int Offset { get { return offset; } }
-        public void ScrollTo(Control c) { ScrollBy(c.Top - offset); }
         public void ScrollTop() { offset = 0; Content.Top = 0; bar.Value = 0; bar.Invalidate(); }
     }
 
@@ -506,7 +505,7 @@ namespace SoundBalancer
         public bool Wrap;
         public int MinWidth;
         public int Radius;
-        public bool Center;
+        public bool Center, ToRight;
 
         public Txt(string text, Font font, Color fg, Color bg, bool wrap = false)
         {
@@ -523,9 +522,9 @@ namespace SoundBalancer
         {
             get
             {
-                var f = TextFormatFlags.NoPrefix | (Center ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left);
+                var f = TextFormatFlags.NoPrefix | (Center ? TextFormatFlags.HorizontalCenter : ToRight ? TextFormatFlags.Right : TextFormatFlags.Left);
                 return Wrap ? f | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl
-                            : f | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
+                            : f | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
             }
         }
 
@@ -755,48 +754,125 @@ namespace SoundBalancer
         protected override bool On { get { return isChecked; } }
     }
 
-    /// <summary>Half of the tab strip: text with the feature's switch beside it, and a line under the chosen one.</summary>
-    class TabButton : Press
+    /// <summary>One page in the menu on the left.</summary>
+    class NavButton : Press, IMeasurable
     {
-        bool selected;
-        public Action Command;
-        public readonly Check Use;
-        public bool Selected { get { return selected; } set { selected = value; BackColor = value ? Theme.Surface : Theme.Bg; Invalidate(true); } }
+        static readonly PointF[][][] Icons = {
+            new[] { P(3, 9, 10, 3, 17, 9, 17, 17, 12, 17, 12, 12, 8, 12, 8, 17, 3, 17, 3, 9) },
+            new[] { P(4, 4, 16, 4, 16, 13, 9.5f, 13, 6, 16, 6, 13, 4, 13, 4, 4) },
+            new[] { P(5, 3, 5, 17), P(10, 3, 10, 17), P(15, 3, 15, 17), P(3, 12, 7, 12), P(8, 7, 12, 7), P(13, 11, 17, 11) },
+            new[] { P(10, 6, 10, 10, 13, 12) },
+            new[] { P(3, 6, 17, 6, 17, 15, 3, 15, 3, 6), P(7, 12, 13, 12), P(6, 9, 6.1f, 9), P(10, 9, 10.1f, 9), P(14, 9, 14.1f, 9) },
+            new[] { P(3, 6, 11, 6), P(15, 6, 17, 6), P(3, 14, 5, 14), P(9, 14, 17, 14), P(13, 4, 13, 8), P(7, 12, 7, 16) } };
+        static PointF[] P(params float[] v) { return Enumerable.Range(0, v.Length / 2).Select(i => new PointF(v[2 * i], v[2 * i + 1])).ToArray(); }
 
-        public TabButton(string text, bool on)
+        readonly int icon;
+        bool selected, off, hover;
+        public Action Command;
+
+        public NavButton(string text, int icon)
         {
             Text = text;
-            Font = Theme.F(11, true);
+            this.icon = icon;
+            BackColor = Theme.Side;
             AccessibleRole = AccessibleRole.PageTab;
             AccessibleName = text;
-            Use = new Check("", on) { AccessibleName = text + " 사용" };
-            Controls.Add(Use);
         }
 
-        int TextWidth { get { return Lay.Measure(Text, Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width; } }
-        int Start { get { return Math.Max(Theme.Px(8), (Width - TextWidth - Theme.Px(8) - Use.Width) / 2); } }
-
-        protected override void OnResize(EventArgs e)
-        {
-            base.OnResize(e);
-            if (Use == null) return;
-            Use.Size = Use.MeasureSize(0);
-            Use.Location = new Point(Start + TextWidth + Theme.Px(8), (Height - Use.Height) / 2);
-        }
+        public void Set(bool selected, bool off) { this.selected = selected; this.off = off; AccessibleDescription = off ? "꺼짐" : null; Invalidate(); }
+        public Size MeasureSize(int width) { return new Size(width > 0 ? width : Theme.Px(188), Theme.Px(42)); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             g.Clear(BackColor);
-            using (var line = new SolidBrush(Theme.Border)) g.FillRectangle(line, 0, Height - 1, Width, 1);
-            if (selected) using (var b = new SolidBrush(Theme.Accent)) g.FillRectangle(b, 0, Height - Theme.Px(3), Width, Theme.Px(3));
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(Start, 0, TextWidth, Height), selected ? Theme.Accent : Theme.Muted,
-                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (selected || hover)
+                using (var b = new SolidBrush(selected ? Theme.Track : Theme.Bg))
+                using (var p = Theme.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), Theme.Px(10))) g.FillPath(b, p);
+            Color fg = selected ? Theme.Ink : Theme.Muted;
+            var state = g.Save();
+            float s = Theme.Px(20) / 20f;
+            g.TranslateTransform(Theme.Px(12), (Height - 20 * s) / 2);
+            g.ScaleTransform(s, s);
+            using (var pen = new Pen(fg, 1.7f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                foreach (var line in Icons[icon]) g.DrawLines(pen, line);
+                if (icon == 3) g.DrawEllipse(pen, 3, 3, 14, 14);
+            }
+            g.Restore(state);
+            var flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
+            TextRenderer.DrawText(g, Text, Theme.F(10.5f, selected), new Rectangle(Theme.Px(42), 0, Width - Theme.Px(42), Height), fg, flags);
+            if (off) TextRenderer.DrawText(g, "꺼짐", Theme.F(9), new Rectangle(0, 0, Width - Theme.Px(8), Height), Theme.Muted, flags | TextFormatFlags.Right);
             Ring(g);
         }
 
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); }
         protected override void Pressed() { if (Command != null) Command(); }
         protected override bool On { get { return selected; } }
+    }
+
+    /// <summary>One line of a table: cells of fixed width; 0 takes what is left, a negative width keeps the cell at its right side.</summary>
+    class Cols : Box
+    {
+        readonly int[] widths;
+        public Cols(Color bg, params int[] widths) { BackColor = bg; this.widths = widths; }
+        public T Put<T>(T c) where T : Control { AddItem(c, Side.Left, default(Padding)); return c; }
+
+        int[] Cells(int width)
+        {
+            int gap = Theme.Px(10), rest = width - Padding.Horizontal - gap * (widths.Length - 1) - widths.Sum(w => Theme.Px(Math.Abs(w)));
+            return widths.Select(w => w == 0 ? Math.Max(1, rest) : Theme.Px(Math.Abs(w))).ToArray();
+        }
+
+        static int WidthIn(Control c, int cell) { return c is LevelBar || c is Box || c is Txt ? cell : Math.Min(cell, Lay.NaturalWidth(c)); }
+
+        protected override Size Measure(int width)
+        {
+            if (width <= 0) width = widths.Sum(w => Theme.Px(w == 0 ? 120 : Math.Abs(w))) + Theme.Px(10) * (widths.Length - 1) + Padding.Horizontal;
+            var cells = Cells(width);
+            return new Size(width, Padding.Vertical + items.Select((i, n) => Lay.HeightFor(i.C, WidthIn(i.C, cells[n]))).DefaultIfEmpty(0).Max());
+        }
+
+        protected override void Arrange()
+        {
+            var cells = Cells(ClientSize.Width);
+            int x = Padding.Left, inner = ClientSize.Height - Padding.Vertical;
+            for (int n = 0; n < items.Count; n++)
+            {
+                var c = items[n].C;
+                int w = WidthIn(c, cells[n]), h = Lay.HeightFor(c, w);
+                c.SetBounds(widths[n] < 0 ? x + cells[n] - w : x, Padding.Top + Math.Max(0, (inner - h) / 2), w, h);
+                var b = c as Box;
+                if (b != null) b.DoLayout();
+                x += cells[n] + Theme.Px(10);
+            }
+        }
+    }
+
+    /// <summary>"therefore": from the app that is heard to the apps turned down.</summary>
+    class ArrowSign : Control
+    {
+        public ArrowSign(Color bg)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = bg;
+            Size = new Size(Theme.Px(64), Theme.Px(32));
+            AccessibleName = "그래서 줄어드는 앱";
+        }
+        public void Set(bool on) { var c = on ? Theme.Level : Theme.Faint; if (ForeColor != c) ForeColor = c; }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            float s = Theme.Px(100) / 100f, y = Height / 2f, x = (Width - 44 * s) / 2;
+            using (var pen = new Pen(ForeColor, 3 * s) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                e.Graphics.DrawLine(pen, x, y, x + 44 * s, y);
+                e.Graphics.DrawLines(pen, new[] { new PointF(x + 33 * s, y - 11 * s), new PointF(x + 44 * s, y), new PointF(x + 33 * s, y + 11 * s) });
+            }
+        }
     }
 
     /// <summary>A row of choices of which one is picked (-1: none of them). Arrow keys move the choice.</summary>
@@ -819,7 +895,7 @@ namespace SoundBalancer
         }
 
         public int Index { get { return index; } }
-        int[] Widths() { return names.Select(n => Lay.Measure(n, Theme.F(10, true), Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + Theme.Px(14)).ToArray(); }
+        int[] Widths() { return names.Select(n => Lay.Measure(n, Theme.F(10, true), Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + Theme.Px(20)).ToArray(); }
         public Size MeasureSize(int width) { return new Size(width > 0 ? width : Widths().Sum() + 1, Font.Height + Theme.Px(12)); }
 
         /// <summary>Right edge of every choice; spare width is shared out.</summary>
@@ -846,21 +922,18 @@ namespace SoundBalancer
             g.SmoothingMode = SmoothingMode.AntiAlias;
             var edges = Edges();
             using (var path = Theme.Rounded(new Rectangle(0, 0, Width - 1, Height - 1), Theme.Px(6)))
-            using (var field = new SolidBrush(Theme.Field))
-            using (var accent = new SolidBrush(Theme.Accent))
-            using (var pen = new Pen(Theme.BoxLine))
+            using (var field = new SolidBrush(Theme.Fill))
+            using (var accent = new SolidBrush(Enabled ? Theme.Level : Theme.Track))
             {
                 g.FillPath(field, path);
-                g.SetClip(path);
-                if (index >= 0) { int l = index == 0 ? 0 : edges[index - 1]; g.FillRectangle(accent, l, 0, edges[index] - l + 1, Height); }
-                g.ResetClip();
-                g.DrawPath(pen, path);
+                int l = index <= 0 ? 0 : edges[index - 1], m = Theme.Px(2);
+                if (index >= 0) using (var p = Theme.Rounded(new Rectangle(l + m, m, edges[index] - l - 1 - 2 * m, Height - 1 - 2 * m), Theme.Px(6))) g.FillPath(accent, p);
             }
             for (int i = 0; i < names.Length; i++)
             {
                 int l = i == 0 ? 0 : edges[i - 1];
                 var r = new Rectangle(l, 0, edges[i] - l, Height);
-                TextRenderer.DrawText(g, names[i], Theme.F(10, i == index), r, !Enabled ? Theme.Disabled : i == index ? Theme.OnAccent : Theme.Ink,
+                TextRenderer.DrawText(g, names[i], Theme.F(10, i == index), r, !Enabled ? Theme.Disabled : i == index ? Theme.OnLevel : Theme.Ink,
                     TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
             if (Focused && ShowFocusCues)
@@ -931,19 +1004,22 @@ namespace SoundBalancer
             if (now == kind) return;
             kind = now;
             BackColor = dot.BackColor = text.BackColor = now == 0 ? Theme.Fill : Theme.AccentSoft;
-            dot.ForeColor = now == 0 ? Theme.Faint : now == 1 ? Theme.Accent : Theme.Amber;
+            dot.ForeColor = now == 0 ? Theme.Faint : Theme.Accent;
             Invalidate(true);
         }
     }
 
-    /// <summary>Level bar (−60…0 dB): the sound that is left is solid, what was taken off (or added) is striped, and a
-    /// black handle sets the threshold or target. Drag it, or use the arrow keys.</summary>
+    /// <summary>−60…0 dB. A plain meter: the sound that is left is solid, what was taken off (or added) is striped, a line marks
+    /// the threshold or target. With onChange a slider for that value (drag it, or use the arrow keys), and a thin meter below.</summary>
     class LevelBar : Control
     {
         double heard = AppInfo.MeterFloorDb, left = AppInfo.MeterFloorDb, value;
         readonly Action<double> onChange;      // null: a plain meter
         readonly bool handle;
         bool dragging;
+        Color fill = Theme.Ink;
+        public Color Fill { set { if (value != fill) { fill = value; Invalidate(); } } }
+        public Color Mark = Theme.Level;
 
         public LevelBar(string name, Color bg, double? value = null, Action<double> onChange = null)
         {
@@ -985,7 +1061,7 @@ namespace SoundBalancer
             Invalidate(new Rectangle(from - 2, 0, to - from + 4, Height));
         }
 
-        const int Pad = 0;
+        int Pad { get { return onChange != null ? Theme.Px(8) : 0; } }
         int X(double db) { return Pad + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, (db - AppInfo.MeterFloorDb) / -AppInfo.MeterFloorDb)) * (Width - 2 * Pad)); }
         Color Dim(Color c) { return Enabled ? c : Color.FromArgb((c.R * 2 + BackColor.R * 3) / 5, (c.G * 2 + BackColor.G * 3) / 5, (c.B * 2 + BackColor.B * 3) / 5); }
 
@@ -994,35 +1070,45 @@ namespace SoundBalancer
             var g = e.Graphics;
             g.Clear(BackColor);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            int h = Theme.Px(12), y = (Height - h) / 2;
-            var track = new Rectangle(Pad, y, Width - 2 * Pad, h);
-            if (track.Width <= 0) return;
-            using (var path = Theme.Rounded(track, Theme.Px(4)))
-            using (var bg = new SolidBrush(Dim(Theme.Track)))
-            using (var solid = new SolidBrush(Dim(Theme.Level)))
+            int lo = X(Math.Min(heard, left)), hi = X(Math.Max(heard, left));
+            if (onChange != null)
             {
-                g.FillPath(bg, path);
-                g.SetClip(path);
-                int lo = X(Math.Min(heard, left)), hi = X(Math.Max(heard, left));
-                g.FillRectangle(solid, Pad, y, lo - Pad, h);
-                if (hi > lo)
-                {
-                    using (var light = new SolidBrush(Dim(Theme.CutLight))) g.FillRectangle(light, lo, y, hi - lo, h);
-                    g.IntersectClip(new Rectangle(lo, y, hi - lo, h));
-                    using (var stripe = new Pen(Dim(Theme.CutDark), Theme.Px(4)))
-                        for (int x = Pad - h; x < hi + h; x += Theme.Px(9)) g.DrawLine(stripe, x, y + h, x + h / 2, y);
-                }
-                g.ResetClip();
+                int k = Theme.Px(16), th = Theme.Px(6), ty = Height / 2 - Theme.Px(3) - th / 2, at = X(value), my = ty + th + Theme.Px(8), mh = Theme.Px(4);
+                Strip(g, Pad, Width - Pad, ty, th, Theme.Track);
+                Strip(g, Pad, at, ty, th, Theme.Level);
+                Strip(g, Pad, Width - Pad, my, mh, Theme.Track);
+                Strip(g, Pad, hi, my, mh, Theme.Faint);
+                Strip(g, Pad, lo, my, mh, Theme.Muted);
+                using (var b = new SolidBrush(Dim(Theme.Level))) g.FillEllipse(b, at - k / 2, ty + th / 2 - k / 2, k, k);
             }
-            if (handle)
+            else
             {
-                int w = Theme.Px(12), x = Math.Max(0, Math.Min(Width - 1 - w, X(value) - w / 2)), m = Theme.Px(4);
-                var knob = new Rectangle(x, m, w, Height - 1 - 2 * m);
-                using (var white = new SolidBrush(BackColor)) using (var p = Theme.Rounded(Rectangle.Inflate(knob, Theme.Px(2), Theme.Px(2)), Theme.Px(7))) g.FillPath(white, p);
-                using (var ink = new SolidBrush(Dim(Theme.Ink))) using (var p = Theme.Rounded(knob, Theme.Px(5))) g.FillPath(ink, p);
-                using (var grip = new Pen(BackColor, Math.Max(1, Theme.Px(1.5)))) g.DrawLine(grip, x + w / 2, knob.Y + Theme.Px(8), x + w / 2, knob.Bottom - Theme.Px(8));
+                int h = Math.Min(Height, Theme.Px(14)), y = (Height - h) / 2;
+                if (Width <= 0) return;
+                using (var path = Theme.Rounded(new Rectangle(0, y, Width, h), h / 2))
+                using (var bg = new SolidBrush(Dim(Theme.Track)))
+                using (var solid = new SolidBrush(Dim(fill)))
+                {
+                    g.FillPath(bg, path);
+                    g.SetClip(path);
+                    g.FillRectangle(solid, 0, y, lo, h);
+                    if (hi > lo)
+                    {
+                        g.IntersectClip(new Rectangle(lo, y, hi - lo, h));
+                        using (var stripe = new Pen(Dim(Theme.Faint), Theme.Px(2)))
+                            for (int x = -h; x < hi + h; x += Theme.Px(7)) g.DrawLine(stripe, x, y + h, x + h, y);
+                        g.SetClip(path);
+                    }
+                    if (handle) using (var line = new SolidBrush(Dim(Mark))) g.FillRectangle(line, Math.Max(0, Math.Min(Width - Theme.Px(3), X(value) - Theme.Px(1))), y, Theme.Px(3), h);
+                    g.ResetClip();
+                }
             }
             if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle);
+        }
+
+        void Strip(Graphics g, int from, int to, int y, int h, Color c)
+        {
+            if (to > from) using (var b = new SolidBrush(Dim(c))) using (var p = Theme.Rounded(new Rectangle(from, y, to - from, h), h / 2)) g.FillPath(b, p);
         }
 
         void FromMouse(int x) { Value = AppInfo.MeterFloorDb + (double)(x - Pad) / Math.Max(1, Width - 2 * Pad) * -AppInfo.MeterFloorDb; }

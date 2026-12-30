@@ -13,6 +13,7 @@ namespace SoundBalancer
     class AppState
     {
         public string Name;
+        public string FaderKey;                                       // what this app's verdict is remembered under
         public double ActiveGr, Gr, Input = AppInfo.MeterFloorDb;
         public Ring History = new Ring(80), Trace = new Ring(40), Recent = new Ring(16);
         public double DuckFactor = 1, FadeFrom = 1, FadeTo = 1, FadeStart, FadeDur, HeldGr;
@@ -34,6 +35,26 @@ namespace SoundBalancer
         public List<TimedValue> ProbeReadings = new List<TimedValue>();   // readings with our other moves taken off
         public Ring ProbeBase = new Ring(40);                         // our gain without the wiggle, for that
         public List<double> ProbeDiffs = new List<double>();
+
+        /// <summary>Is it measured before or after its volume? Ask again from the start.</summary>
+        public void ResetProbe()
+        {
+            ProbeDone = false;
+            ProbeDiffs.Clear();
+            ProbeReadings.Clear();
+            ProbePairAt = -1;
+            ProbeDb = 0.0;
+            FaderVotes = 0;
+        }
+    }
+
+    /// <summary>One stretch of talking that turned apps down, for "왜 줄었나요?".</summary>
+    class DuckRecord
+    {
+        public DateTime At;
+        public double Start, End;                                      // engine clock
+        public readonly List<string> By = new List<string>();          // the trigger apps that were heard
+        public readonly Dictionary<string, double> Most = new Dictionary<string, double>();     // per app: the most it was reduced (dB)
     }
 
     class OriginalVolume
@@ -113,6 +134,8 @@ namespace SoundBalancer
         public string GateBy;        // the trigger that is above its threshold (the loudest one)
         public int Ducked;           // apps with sound sessions that are reduced now
         public bool GateOn;          // ducking is on this tick (trigger above its threshold, or the return delay)
+        public const double DuckLogGapS = 10.0;      // talk that goes on within this time is one record
+        public readonly List<DuckRecord> DuckLog = new List<DuckRecord>();       // the last 100, only in memory
         public double TriggerLevel = AppInfo.MeterFloorDb;
         public Dictionary<string, double> TriggerReadings = new Dictionary<string, double>();
         public double TriggerBoost, MasterBoost;
@@ -204,6 +227,8 @@ namespace SoundBalancer
 
         public bool AnyFeatureOn() { return S.ActiveEnabled || S.AgcEnabled; }
 
+        /// <summary>Of a difference between two levels: LUFS counts it in LU (as large as a dB).</summary>
+        public string ChangeUnit() { return S.MeasureMode == "lufs" ? "LU" : "dB"; }
         public string LevelUnit() { return S.MeasureMode == "lufs" ? "LUFS" : "dB"; }
 
         // ── latency ──
@@ -666,7 +691,7 @@ namespace SoundBalancer
                 if (st.NormEnergy <= 0.0) st.NormEnergy = energy;
                 else
                 {
-                    double tau = energy > st.NormEnergy ? NormAttackTauS : NormDecayS(S.AgcReleaseMs);
+                    double tau = energy > st.NormEnergy ? NormAttackTauS : NormDecayS(cfg.AgcReleaseMs);
                     st.NormEnergy += (energy - st.NormEnergy) * (1.0 - Math.Exp(-dt / tau));
                 }
             }
@@ -678,7 +703,7 @@ namespace SoundBalancer
             double level = 10.0 * Math.Log10(st.NormEnergy);
             st.AgcLevel = level;
             double desired = Math.Max(st.AgcFloor, Math.Min(st.AgcCeiling, cfg.AgcTarget - level + st.Headroom));
-            return gain + Math.Max(-NormDownRate * dt, Math.Min(NormUpRate(S.AgcReleaseMs) * dt, desired - gain));
+            return gain + Math.Max(-NormDownRate * dt, Math.Min(NormUpRate(cfg.AgcReleaseMs) * dt, desired - gain));
         }
 
         void ResetGate()
@@ -856,11 +881,49 @@ namespace SoundBalancer
             st.LatCooldown = now + 2.0;
             var segment = st.Trace.Where(p => evt - 0.4 <= p.T && p.T <= evt + 0.6).ToList();
             // an app measured before its volume can't teach the latency
-            if (!FixedLatencyS.HasValue && !S.PreFaderApps.Contains(AppInfo.Fold(st.Name)))
+            if (!FixedLatencyS.HasValue && !PreFader(st))
             {
                 double? lag = Latency.Analyze(segment, history.ToList());
                 if (lag.HasValue) LearnLatency(lag.Value);
             }
+        }
+
+        /// <summary>Verdicts belong to an app in its folder: many games share one exe name. (The name alone when the folder is unknown.)</summary>
+        static string FaderKey(SessionEntry sess) { return sess.Folder == "" ? sess.Ncf : sess.Ncf + "|" + sess.Folder; }
+
+        /// <summary>This name now belongs to another app (a different game with the same exe name), or it is new here.</summary>
+        void SetFaderKey(AppState st, string key)
+        {
+            if (st.FaderKey == key) return;
+            if (st.FaderKey != null) st.ResetProbe();
+            st.FaderKey = key;
+            // a name saved without its folder: "follows its volume" is what nearly every app does, so the first app of
+            // that name takes it over. (The other verdict only counts until this very app is checked: PreFader)
+            string ncf = AppInfo.Fold(st.Name);
+            if (key == ncf || S.PreFaderApps.Contains(key) || !S.FaderCheckedApps.Remove(ncf)) return;
+            if (!S.FaderCheckedApps.Contains(key)) S.FaderCheckedApps.Add(key);
+            RequestSave();
+        }
+
+        /// <summary>Is this app's reading taken before its volume?</summary>
+        bool PreFader(AppState st)
+        {
+            return S.PreFaderApps.Contains(st.FaderKey) || (S.PreFaderApps.Contains(AppInfo.Fold(st.Name)) && !S.FaderCheckedApps.Contains(st.FaderKey));
+        }
+
+        void SetPreFader(AppState st)
+        {
+            S.PreFaderApps.Remove(AppInfo.Fold(st.Name));      // the old entry without a folder was this app
+            S.PreFaderApps.Add(st.FaderKey);
+            RequestSave();
+        }
+
+        /// <summary>Forgets what was found out about an app (an entry of PreFaderApps or FaderCheckedApps): it is checked again.</summary>
+        public void ForgetVerdict(string key)
+        {
+            S.PreFaderApps.Remove(key);
+            S.FaderCheckedApps.Remove(key);
+            foreach (var st in State.Values) if (st.FaderKey == key || AppInfo.Fold(st.Name) == key) st.ResetProbe();
         }
 
         /// <summary>Some apps (seen with Wuthering Waves) reach the loopback meter before their session volume is
@@ -874,10 +937,9 @@ namespace SoundBalancer
         {
             if (now < st.FaderCheckAt) return;
             st.FaderCheckAt = now + 0.5;
-            string ncf = AppInfo.Fold(st.Name);
             // the wiggle already proved it follows its volume: this rougher test misread browsers (a new tab starts at
             // full volume while our record says it is ducked), and then ducked sound was taken for the real level
-            if (S.PreFaderApps.Contains(ncf) || S.FaderCheckedApps.Contains(ncf)) return;
+            if (PreFader(st) || S.FaderCheckedApps.Contains(st.FaderKey)) return;
             var segment = st.Trace.Where(p => p.T >= now - 1.0).ToList();
             double lag = LatencyS();
             bool impossible = false;
@@ -888,9 +950,8 @@ namespace SoundBalancer
             }
             st.FaderVotes = impossible ? st.FaderVotes + 1 : 0;
             if (st.FaderVotes < 3) return;
-            S.PreFaderApps.Add(ncf);
             WriteDiagnostic("PREFADER", "app='" + st.Name + "' is measured before its volume: our gain is no longer taken off");
-            RequestSave();
+            SetPreFader(st);
         }
 
 
@@ -908,9 +969,9 @@ namespace SoundBalancer
         /// it takes some dozens to a few hundred pairs (one to a few minutes of sound; the loudness safeguard holds
         /// the app up meanwhile); the result is remembered and never asked again.
         /// Returns the dip to apply now.</summary>
-        double ProbeStep(AppState st, string ncf, bool hasLevel, double levelRaw, double now, double lag)
+        double ProbeStep(AppState st, bool hasLevel, double levelRaw, double now, double lag)
         {
-            if (!ProbeEnabled || st.ProbeDone || S.PreFaderApps.Contains(ncf) || S.FaderCheckedApps.Contains(ncf))
+            if (!ProbeEnabled || st.ProbeDone || S.PreFaderApps.Contains(st.FaderKey) || S.FaderCheckedApps.Contains(st.FaderKey))
                 return st.ProbeDb = 0.0;
             double baseGain = st.AgcGain - st.Gr;
             st.ProbeBase.Push(now, baseGain);
@@ -939,7 +1000,7 @@ namespace SoundBalancer
                                 Func<List<double>, double> energy = xs => 10.0 * Math.Log10(xs.Average(v => Math.Pow(10, v / 10.0)));
                                 double d = st.ProbeDipFirst ? energy(a) - energy(b) : energy(b) - energy(a);
                                 st.ProbeDiffs.Add(d);
-                                ProbeDecide(st, ncf);
+                                ProbeDecide(st);
                             }
                         }
                         st.ProbePairAt = -1;
@@ -961,7 +1022,7 @@ namespace SoundBalancer
             return st.ProbeDb = dip ? -ProbeDipDb : 0.0;
         }
 
-        void ProbeDecide(AppState st, string ncf)
+        void ProbeDecide(AppState st)
         {
             var ds = st.ProbeDiffs;
             int n = ds.Count;
@@ -983,16 +1044,15 @@ namespace SoundBalancer
                 if (mean + 2.5 * se < mid)
                 {
                     st.ProbeDone = true;
-                    S.FaderCheckedApps.Add(ncf);
+                    S.FaderCheckedApps.Add(st.FaderKey);
                     WriteDiagnostic("PROBE", "app='" + st.Name + "' follows its volume" + how);
                     RequestSave();
                 }
                 else if (mean - 2.5 * se > mid)
                 {
                     st.ProbeDone = true;
-                    S.PreFaderApps.Add(ncf);
                     WriteDiagnostic("PREFADER", "app='" + st.Name + "' is measured before its volume (wiggle" + how + ")");
-                    RequestSave();
+                    SetPreFader(st);
                 }
             }
             if (!st.ProbeDone && n >= ProbeMaxPairs) st.ProbeDone = true;   // undecided: try again next start
@@ -1133,8 +1193,13 @@ namespace SoundBalancer
             }
             var names = new List<KeyValuePair<string, string>>();
             var nameSet = new HashSet<string>();
+            var faderKeys = new Dictionary<string, string>();
             foreach (var sess in SessionCache)
-                if (nameSet.Add(sess.Ncf)) names.Add(new KeyValuePair<string, string>(sess.Ncf, sess.Name));
+                if (nameSet.Add(sess.Ncf))
+                {
+                    names.Add(new KeyValuePair<string, string>(sess.Ncf, sess.Name));
+                    faderKeys[sess.Ncf] = FaderKey(sess);
+                }
             foreach (var kv in listed)
                 if (nameSet.Add(kv.Key)) names.Add(new KeyValuePair<string, string>(kv.Key, kv.Value.Name));
             var configs = new Dictionary<string, CfgEntry>();
@@ -1192,6 +1257,8 @@ namespace SoundBalancer
                     if (entry == null) continue;
                     st = State[ncf] = new AppState { Name = kv.Value };
                 }
+                string faderKey;
+                SetFaderKey(st, faderKeys.TryGetValue(ncf, out faderKey) ? faderKey : st.FaderKey ?? ncf);     // (not running: as it was)
                 bool activeAllowed = entry != null && entry.Active;
                 bool agcAllowed = entry != null && entry.Agc;
 
@@ -1203,7 +1270,7 @@ namespace SoundBalancer
                 // (read below the −60 floor: a turned-down app can measure under −60 and still be playing; treating
                 // that as silence made size-proportional ducking let go and grab again)
                 // (an app measured before its volume already reads as at its own slider: nothing to take off)
-                bool preFader = S.PreFaderApps.Contains(ncf);
+                bool preFader = PreFader(st);
                 if (!hasLevel || levelRaw <= KWeightedMeter.DeepFloorDb + 1.0) levelIn = AppInfo.MeterFloorDb;
                 else levelIn = Math.Max(AppInfo.MeterFloorDb, Math.Min(12.0, levelRaw - (preFader ? 0.0 : Dsp.WindowedGain(st.History, now, lag, MeterWindowS))));
                 // A corrected reading louder than any app plays means the meter didn't hear our volume (an app measured
@@ -1243,7 +1310,7 @@ namespace SoundBalancer
                 st.Gr = Math.Min(AppInfo.MaxGrDb, st.ActiveGr);
                 // (not a trigger app: its own processes are never adjusted, so a wiggle would only exist on paper)
                 // (volume % sets the volume whatever the app's level is: nothing to find out)
-                if (((activeAllowed && activeOn && style != "duck") || (agcAllowed && agcOn)) && !triggerNames.Contains(ncf) && !untouched.Contains(ncf)) ProbeStep(st, ncf, hasLevel, levelRaw, now, lag);
+                if (((activeAllowed && activeOn && style != "duck") || (agcAllowed && agcOn)) && !triggerNames.Contains(ncf) && !untouched.Contains(ncf)) ProbeStep(st, hasLevel, levelRaw, now, lag);
                 else { st.ProbeDb = 0.0; st.ProbePairAt = -1; }
                 // the wiggle stays out of the gain record: normalize and ducking must not react to it (they would move
                 // the volume in step with our pattern and blur the answer); it is only a ±1 dB flutter for them.
@@ -1264,6 +1331,7 @@ namespace SoundBalancer
             var headroom = new Dictionary<string, double>();
             var onMaster = new HashSet<string>();
             var given = new Dictionary<string, double>();
+            var cut = new Dictionary<string, double>();      // apps that are turned down for talking now, by how much
             foreach (var sess in SessionCache)
             {
                 string ncf = sess.Ncf;
@@ -1297,6 +1365,7 @@ namespace SoundBalancer
                     gr = noDuck ? 0.0 : st.Gr;
                     boost = noAgc ? 0.0 : st.AgcGain + st.ProbeDb;
                     activePart = noDuck ? 0.0 : st.ActiveGr;
+                    if (gr >= 0.5) cut[sess.Name] = gr;
                 }
                 double factor = gr >= AppInfo.MaxGrDb - 0.01 ? 0.0 : Math.Pow(10, (boost - gr + extra) / 20.0);
                 if (triggerFamily)
@@ -1343,7 +1412,26 @@ namespace SoundBalancer
                                         .Select(p => p.Key).ToList())
                 State.Remove(ncf);
             GateOn = activeOn && latched;
+            Ducked = cut.Count;
+            if (GateOn && cut.Count > 0) LogDuck(now, cut);
             UpdateStatus(activeOn, latched, holding);
+        }
+
+        void LogDuck(double now, Dictionary<string, double> cut)
+        {
+            var r = DuckLog.LastOrDefault();
+            if (r == null || now - r.End > DuckLogGapS)
+            {
+                DuckLog.Add(r = new DuckRecord { At = DateTime.Now, Start = now });
+                if (DuckLog.Count > 100) DuckLog.RemoveAt(0);
+            }
+            r.End = now;
+            if (!r.By.Contains(GateBy)) r.By.Add(GateBy);
+            foreach (var kv in cut)
+            {
+                double most;
+                r.Most[kv.Key] = r.Most.TryGetValue(kv.Key, out most) ? Math.Max(most, kv.Value) : kv.Value;
+            }
         }
 
         /// <summary>One plain line for the window; the numbers are on the app rows.</summary>
@@ -1351,7 +1439,7 @@ namespace SoundBalancer
         {
             // (a listed app that is not running has a state too)
             var here = new HashSet<string>(SessionCache.Select(x => x.Ncf));
-            int ducked = Ducked = State.Count(p => p.Value.Gr >= 0.5 && here.Contains(p.Key));
+            int ducked = Ducked;
             if (OwnMuted) { SetStatus("볼륨 믹서에서 사운드 밸런서가 음소거되어 소리를 잴 수 없습니다. 음소거를 풀어 주세요."); return; }
             var parts = new List<string>();
             if (activeOn)
@@ -1360,7 +1448,7 @@ namespace SoundBalancer
                           : "소리가 나기를 기다리는 중");
             int leveled = State.Count(p => Math.Abs(p.Value.AgcGain) >= 0.3 && here.Contains(p.Key));
             if (S.AgcEnabled && !latched) parts.Add(leveled > 0 ? "앱 " + leveled + "개의 크기를 맞추는 중" : "소리가 나는 앱의 크기를 맞춥니다");
-            if (MasterBoost > 0.05) parts.Add("Windows 전체 볼륨 +" + MasterBoost.ToString("F1", CultureInfo.InvariantCulture) + " dB");
+            if (MasterBoost > 0.05) parts.Add("Windows 전체 볼륨 +" + MasterBoost.ToString("F1", CultureInfo.InvariantCulture) + " " + ChangeUnit());
             SetStatus(string.Join(" · ", parts));
         }
 

@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.5.2";
+        public const string Version = "1.6.0";      // while working on it: the last released number + b
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
@@ -63,6 +63,124 @@ namespace SoundBalancer
         public static string Fold(string s) { return (s ?? "").ToLowerInvariant(); }
     }
 
+    /// <summary>A global shortcut as one number: the key code (or mouse button) plus the Shift/Ctrl/Alt bits of Windows.Forms.Keys
+    /// and one for the Windows key. Modifiers alone: the last of them is the key code. 0: none.</summary>
+    static class HotKey
+    {
+        public const int Shift = 0x10000, Ctrl = 0x20000, Alt = 0x40000, Win = 0x80000;
+        static readonly int[] Modifier = { Ctrl, Alt, Shift, Win }, ModifierKey = { 0x11, 0x12, 0x10, 0x5B };
+        static readonly string[] ModifierName = { "Ctrl", "Alt", "Shift", "Windows" };
+        static readonly Dictionary<int, string> Names = new Dictionary<int, string> {
+            { 3, "Break" }, { 4, "마우스 가운데" }, { 5, "마우스 뒤로" }, { 6, "마우스 앞으로" }, { 8, "Backspace" }, { 9, "Tab" }, { 0x0C, "숫자판 5" }, { 0x0D, "Enter" },
+            { 0x13, "Pause" }, { 0x14, "Caps Lock" }, { 0x15, "한/영" }, { 0x19, "한자" }, { 0x1B, "Esc" }, { 0x20, "스페이스" }, { 0x21, "Page Up" }, { 0x22, "Page Down" },
+            { 0x23, "End" }, { 0x24, "Home" }, { 0x25, "←" }, { 0x26, "↑" }, { 0x27, "→" }, { 0x28, "↓" }, { 0x2C, "Print Screen" }, { 0x2D, "Insert" }, { 0x2E, "Delete" },
+            { 0x5D, "메뉴" }, { 0x5F, "절전" }, { 0x6A, "숫자판 *" }, { 0x6B, "숫자판 +" }, { 0x6D, "숫자판 −" }, { 0x6E, "숫자판 ." }, { 0x6F, "숫자판 /" }, { 0x90, "Num Lock" },
+            { 0x91, "Scroll Lock" }, { 0xAD, "음소거" }, { 0xAE, "볼륨 작게" }, { 0xAF, "볼륨 크게" }, { 0xB0, "다음 곡" }, { 0xB1, "이전 곡" }, { 0xB2, "정지" }, { 0xB3, "재생/일시정지" },
+            { 0xBA, ";" }, { 0xBB, "=" }, { 0xBC, "," }, { 0xBD, "-" }, { 0xBE, "." }, { 0xBF, "/" }, { 0xC0, "`" }, { 0xDB, "[" }, { 0xDC, "\\" }, { 0xDD, "]" }, { 0xDE, "'" } };
+
+        static string KeyName(int vk)
+        {
+            int m = Array.IndexOf(ModifierKey, vk);
+            string name;
+            if (m >= 0) return ModifierName[m];
+            if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return ((char)vk).ToString();
+            if (vk >= 0x60 && vk <= 0x69) return "숫자판 " + (vk - 0x60);
+            if (vk >= 0x70 && vk <= 0x87) return "F" + (vk - 0x6F);
+            return Names.TryGetValue(vk, out name) ? name : "키 " + vk;
+        }
+
+        /// <summary>The left and right modifier keys are one key each.</summary>
+        public static int Plain(int vk) { return vk >= 0xA0 && vk <= 0xA5 ? 0x10 + (vk - 0xA0) / 2 : vk == 0x5C ? 0x5B : vk; }
+
+        public static int ModifierOf(int vk) { int m = Array.IndexOf(ModifierKey, vk); return m < 0 ? 0 : Modifier[m]; }
+
+        /// <summary>The shortcut that is these modifiers and nothing else.</summary>
+        public static int Alone(int modifiers)
+        {
+            for (int i = 3; i >= 0; i--) if ((modifiers & Modifier[i]) != 0) return (modifiers & ~Modifier[i]) | ModifierKey[i];
+            return 0;
+        }
+
+        /// <summary>Any key there is, and the mouse buttons other than left and right (a click must stay a click).</summary>
+        public static bool Valid(int key)
+        {
+            int vk = key & 0xFFFF;
+            return key > 0 && key >> 16 <= 15 && vk > 2 && vk < 255 && Plain(vk) == vk && (ModifierOf(vk) == 0 || Alone((key & ~0xFFFF) | ModifierOf(vk)) == key);
+        }
+
+        /// <summary>May every other program lose this key? Then Windows gives it to us alone. Not a key people type, edit or play
+        /// with (it goes on doing its own job, we only listen), and not F12 (Windows keeps it for debuggers) or Alt+F4.</summary>
+        public static bool Exclusive(int key)
+        {
+            int vk = key & 0xFFFF, mods = key >> 16;
+            if (vk == 0x7B || (vk == 0x73 && (key & Alt) != 0)) return false;
+            if (vk >= 0x70 && vk <= 0x87) return true;
+            bool plain = (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || (vk >= 0x60 && vk <= 0x69) || (vk >= 0x21 && vk <= 0x24) || vk == 0x2D;
+            return plain && (mods & (mods - 1)) != 0;
+        }
+
+        /// <summary>A mouse button, or modifiers alone (Ctrl and a click is not Ctrl alone): the mouse has to be listened to as well.</summary>
+        public static bool NeedsMouse(int key) { int vk = key & 0xFFFF; return (vk >= 4 && vk <= 6) || ModifierOf(vk) != 0; }
+
+        public static string Name(int key)
+        {
+            if (key == 0) return "없음";
+            return string.Concat(Enumerable.Range(0, 4).Where(i => (key & Modifier[i]) != 0).Select(i => ModifierName[i] + " + ")) + KeyName(key & 0xFFFF);
+        }
+    }
+
+    /// <summary>Follows what is held down and tells when a shortcut was pressed: a key together with the modifiers held, or
+    /// modifiers alone, pressed and let go with nothing in between.</summary>
+    class KeyTracker
+    {
+        readonly HashSet<int> down = new HashSet<int>();
+        int held, recent;           // modifiers down now; all of this press, also those already let go
+        bool alone;
+        double last = double.NegativeInfinity, letGo = double.NegativeInfinity;
+
+        public void Sync(Func<int, bool> isDown, int except = 0)
+        {
+            down.Clear();
+            alone = false;
+            for (int vk = 1; vk < 255; vk++) if (HotKey.Plain(vk) != except && isDown(vk)) down.Add(HotKey.Plain(vk));
+            held = recent = down.Aggregate(0, (m, vk) => m | HotKey.ModifierOf(vk));
+        }
+
+        /// <summary>The wheel was turned: modifiers held meanwhile are not alone.</summary>
+        public void Spoil() { alone = false; }
+
+        /// <summary>The shortcut this event completes, or 0.</summary>
+        public int Event(int vk, bool isDown, double now, Func<int, bool> state)
+        {
+            vk = HotKey.Plain(vk);
+            // nothing is heard while a program with administrator rights has the focus: a release may have been missed
+            if (now - last > 2.0) Sync(state, vk);
+            last = now;
+            int modifier = HotKey.ModifierOf(vk);
+            if (isDown)
+            {
+                if (!down.Add(vk)) return 0;             // repeats while it is held
+                alone = modifier != 0 && (held == 0 || alone);
+                if (modifier == 0) return held | vk;
+                recent = held == 0 ? modifier : recent | modifier;
+                held |= modifier;
+                return 0;
+            }
+            bool seen = down.Remove(vk);
+            if (modifier == 0)
+            {
+                alone = false;
+                // a key that another program took for itself: only its release arrives
+                return seen ? 0 : (held != 0 || now - letGo < 0.5 ? recent : 0) | vk;
+            }
+            held &= ~modifier;
+            letGo = now;
+            if (!alone) return 0;
+            alone = false;
+            return HotKey.Alone(recent);
+        }
+    }
+
     class TargetCfg
     {
         public string Name;               // null for the default row
@@ -73,6 +191,7 @@ namespace SoundBalancer
         public int ActiveMinPercent = 0;  // size-proportional: never duck below this % (0 = no floor)
         public bool AgcOn = true;
         public double AgcTarget = -20.0;
+        public int AgcReleaseMs = AppInfo.DefaultReleaseMs;   // normalize: time to raise a quieter app by about 4 dB
         public bool InDuck = true, InAgc = true;   // which of the two lists show this app; the other one treats it like any unlisted app
 
         public TargetCfg Clone() { return (TargetCfg)MemberwiseClone(); }
@@ -88,6 +207,7 @@ namespace SoundBalancer
             d["active_min_percent"] = ActiveMinPercent;
             d["agc_on"] = AgcOn;
             d["agc_target"] = AgcTarget;
+            if (Name != null) d["agc_release_ms"] = AgcReleaseMs;      // the default row's is a setting of its own
             d["in_duck"] = InDuck;
             d["in_agc"] = InAgc;
             return d;
@@ -131,11 +251,12 @@ namespace SoundBalancer
         public bool DarkMode = false;
         public bool SmoothVolume = true;
         public int LatencyMs = 0, LatencySamples = 0;
-        public List<string> PreFaderApps = new List<string>();   // apps whose sound is measured before their volume (learned)
+        // learned; entries are AudioEngine.FaderKey: "name.exe|folder", or the name alone (all of them up to 1.5.2)
+        public List<string> PreFaderApps = new List<string>();   // apps whose sound is measured before their volume
         public List<string> FaderCheckedApps = new List<string>(); // apps checked by the volume wiggle and found to follow their volume
         public bool LoudnessCap = true;                           // ignore corrected readings louder than any app plays
         public bool AgcEnabled = false;
-        public int AgcReleaseMs = AppInfo.DefaultReleaseMs;   // normalize: time to raise a quieter app by about 4 dB
+        public int AgcReleaseMs { get { return DefaultTarget.AgcReleaseMs; } set { DefaultTarget.AgcReleaseMs = value; } }   // of every app not listed
         public int AgcMinVolume = 5;
         public double AgcGateDb = -50.0;
         public bool ActiveEnabled = true;
@@ -143,6 +264,7 @@ namespace SoundBalancer
         public List<TargetCfg> TargetApps = new List<TargetCfg>();
         public TargetCfg DefaultTarget = new TargetCfg();
         public int ActiveAttackMs = 30, ActiveReleaseMs = 500;
+        public int[] HotKeys = new int[4];        // HotKey numbers, in the order of Config.HotKeyValues
     }
 
     static class Json
@@ -171,7 +293,9 @@ namespace SoundBalancer
             "duck_trigger_boost_db", "agc_master_boost", "agc_master_boost_max_db", "duck_knee_db", "measure_mode",
             "dark_mode", "smooth_volume", "latency_ms", "latency_samples", "agc_enabled", "agc_release", "agc_release_ms", "agc_min_volume",
             "agc_gate_db", "active_enabled", "active_style", "target_apps", "default_target",
-            "active_attack_ms", "active_release_ms", "prefader_apps", "fader_checked_apps", "loudness_cap" };
+            "active_attack_ms", "active_release_ms", "prefader_apps", "fader_checked_apps", "loudness_cap",
+            "hotkey_power", "hotkey_duck", "hotkey_norm", "hotkey_pause" };
+        static readonly string[] HotKeyValues = { "hotkey_power", "hotkey_duck", "hotkey_norm", "hotkey_pause" };    // on/off, each feature, break
         static readonly string[] LegacyKeys = { "duck_percent", "threshold_dbfs", "control_mode", "comp_source", "comp_apps",
             "comp_default_enabled", "comp_default_threshold", "comp_default_ratio", "comp_attack_ms", "comp_release_ms", "knee_db" };
 
@@ -272,6 +396,7 @@ namespace SoundBalancer
             t.ActiveMinPercent = ClampI(item.ContainsKey("active_min_percent") ? item["active_min_percent"] : b.ActiveMinPercent, 0, 100);
             t.AgcOn = item.ContainsKey("agc_on") ? Truthy(item["agc_on"]) : b.AgcOn;
             t.AgcTarget = ClampD(item.ContainsKey("agc_target") ? item["agc_target"] : b.AgcTarget, -60, 0);
+            t.AgcReleaseMs = ClampI(item.ContainsKey("agc_release_ms") ? item["agc_release_ms"] : b.AgcReleaseMs, AppInfo.MinReleaseMs, AppInfo.MaxReleaseMs, b.AgcReleaseMs);
             t.InDuck = !item.ContainsKey("in_duck") || Truthy(item["in_duck"]);
             t.InAgc = !item.ContainsKey("in_agc") || Truthy(item["in_agc"]);
             t.Name = item.ContainsKey("name") ? Str(item["name"]) : null;
@@ -301,6 +426,7 @@ namespace SoundBalancer
             {
                 t.InAgc = t.AgcOn = true;
                 t.AgcTarget = d.AgcTarget;
+                t.AgcReleaseMs = d.AgcReleaseMs;
             }
             return true;
         }
@@ -369,6 +495,11 @@ namespace SoundBalancer
             s.PreFaderApps = AsList(V("prefader_apps")).Select(Str).Where(n => n.Length > 0).Select(AppInfo.Fold).Distinct().ToList();
             s.FaderCheckedApps = AsList(V("fader_checked_apps")).Select(Str).Where(n => n.Length > 0).Select(AppInfo.Fold).Distinct().ToList();
             s.PreFaderApps.RemoveAll(s.FaderCheckedApps.Contains);   // in both: wrongly flagged after the wiggle passed (≤ 1.2.1)
+            for (int i = 0; i < HotKeyValues.Length; i++)
+            {
+                int key = ClampI(V(HotKeyValues[i]), 0, int.MaxValue, 0);
+                if (HotKey.Valid(key)) s.HotKeys[i] = key;
+            }
 
             var triggers = new List<TriggerCfg>();
             var rawThresholds = new List<object>();
@@ -399,8 +530,10 @@ namespace SoundBalancer
             {
                 MigrateLegacy(values, s, out targets, out defaultTarget, out defaultBase);
             }
+            int release = s.AgcReleaseMs;
             s.DefaultTarget = SanitizeTarget(defaultTarget, defaultBase);
             s.DefaultTarget.Name = null;
+            s.AgcReleaseMs = release;
             // 5.0 replaced auto level (off for unlisted apps by default) with one-switch normalize, which covers every
             // app: settings from before (no release time saved yet) start with it on for the default row
             if (!Has("agc_release") && !Has("agc_release_ms")) s.DefaultTarget.AgcOn = true;
@@ -409,7 +542,7 @@ namespace SoundBalancer
             {
                 string key = AppInfo.Fold(Str(item["name"]));
                 if (!seen.Add(key)) continue;
-                var t = SanitizeTarget(item);
+                var t = SanitizeTarget(item, new TargetCfg { AgcReleaseMs = release });     // up to 1.5.2 one speed for every app
                 if (t.InDuck || t.InAgc) s.TargetApps.Add(t);
             }
             // Before 2.4 the ducking threshold lived on the target rows and measured the trigger app.
@@ -553,6 +686,7 @@ namespace SoundBalancer
                 S("default_target", Json.Write(def.ToJson()));
                 I("active_attack_ms", s.ActiveAttackMs);
                 I("active_release_ms", s.ActiveReleaseMs);
+                for (int i = 0; i < HotKeyValues.Length; i++) I(HotKeyValues[i], s.HotKeys[i]);
             }
         }
 

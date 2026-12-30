@@ -60,7 +60,7 @@ namespace SoundBalancer
         {
             var d = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(json);
             var version = new Version(((string)d["tag_name"]).TrimStart('v'));
-            if (version <= new Version(current)) return null;
+            if (version <= new Version(current.TrimEnd('b'))) return null;       // 1.5.2b: built on top of 1.5.2, not released
             foreach (Dictionary<string, object> a in (object[])d["assets"])
             {
                 string url = (string)a["browser_download_url"];
@@ -78,7 +78,7 @@ namespace SoundBalancer
         /// <summary>"App v1.2.3.exe" becomes "App v1.3.0.exe"; a name without a version stays.</summary>
         public static string NewName(string path, string version)
         {
-            return Path.Combine(Path.GetDirectoryName(path), new Regex(@"\d+\.\d+\.\d+").Replace(Path.GetFileName(path), version, 1));
+            return Path.Combine(Path.GetDirectoryName(path), new Regex(@"\d+\.\d+\.\d+(b\b)?").Replace(Path.GetFileName(path), version, 1));
         }
 
         static bool Same(string a, string b) { return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase); }
@@ -212,7 +212,7 @@ namespace SoundBalancer
                 return;
             }
             if (!MarkAsked(r.Version)) return;      // cannot remember it: better silent than asking every time
-            if (Ask(w, r, "[아니요]를 누르면 이 버전은 다시 알리지 않습니다.\n나중에 맨 아래 [자세한 설정]의 [업데이트 확인]에서 할 수 있습니다.")) Start(w, r, null);
+            if (Ask(w, r, "[아니요]를 누르면 이 버전은 다시 알리지 않습니다.\n나중에 [설정]의 [업데이트 확인]에서 할 수 있습니다.")) Start(w, r, null);
         }
 
         static bool Ask(Form w, Release r, string note)

@@ -239,7 +239,7 @@ namespace SoundBalancer.Tests
 
         public TargetCfg Target(string name, Action<TargetCfg> values = null)
         {
-            var t = new TargetCfg { Name = name, ActiveOn = false, AgcOn = false };
+            var t = new TargetCfg { Name = name, ActiveOn = false, AgcOn = false, AgcReleaseMs = S.AgcReleaseMs };
             if (values != null) values(t);
             S.TargetApps.Add(t);
             return t;
@@ -2059,6 +2059,181 @@ namespace SoundBalancer.Tests
                 long ms = clock.ElapsedMilliseconds;
                 e.StopAllCaptures();
                 A.Less(ms, 100, "ms");
+            });
+
+            // ── after 1.5.2 ──
+            T("an unreleased build (1.5.2b) is offered the next release, not its own base", () =>
+            {
+                Func<string, string> json = v => "{\"tag_name\":\"v" + v + "\",\"assets\":[{\"browser_download_url\":\"https://github.com/qstluh16/SoundBalancer/releases/download/v" + v +
+                    "/a.exe\",\"size\":7,\"digest\":\"sha256:ab\"}]}";
+                A.True(Updater.Newer(json("1.5.2"), "1.5.2b") == null, "its base");
+                A.Eq(Updater.Newer(json("1.6.0"), "1.5.2b").Version, "1.6.0");
+                A.Eq(Updater.NewName(@"C:\a\SoundBalancer-v1.5.2b.exe", "1.6.0"), @"C:\a\SoundBalancer-v1.6.0.exe");
+                A.Eq(Updater.NewName(@"C:\a\SoundBalancer-v1.5.2.exe", "1.6.0"), @"C:\a\SoundBalancer-v1.6.0.exe");
+                Updater.Newer(json("99.0.0"), AppInfo.Version);       // our own version can be read
+            });
+            T("shortcuts: every key can be chosen, four of them are saved", () =>
+            {
+                const int C = HotKey.Ctrl, L = HotKey.Alt, H = HotKey.Shift, W = HotKey.Win;
+                for (int vk = 3; vk < 255; vk++) if (HotKey.Plain(vk) == vk)
+                {
+                    A.True(HotKey.Valid(vk), "alone " + vk); A.True(HotKey.Name(vk).Trim().Length > 0, "named " + vk);
+                    if (HotKey.ModifierOf(vk) == 0) A.True(HotKey.Valid(C | L | H | W | vk), "with all modifiers " + vk);
+                }
+                foreach (int k in new[] { 0, 1, 2, C | 1, 0xA2, 0x5C, C, C | 0x11, 0x100000 | 0x78, -1, int.MaxValue }) A.False(HotKey.Valid(k), k.ToString("X"));
+                foreach (int k in new[] { 0x78, C | 0x73, C | L | 'M', C | H | '1' }) A.True(HotKey.Exclusive(k), HotKey.Name(k));
+                foreach (int k in new[] { 'M', C | 'C', 0x1B, 0x2E, 0x15, 0x7B, L | 0x73, 5, 0x11, C | L | 0x2E }) A.False(HotKey.Exclusive(k), HotKey.Name(k));
+                A.Eq(HotKey.Name(C | L | 'M'), "Ctrl + Alt + M"); A.Eq(HotKey.Name(0x78), "F9"); A.Eq(HotKey.Name(H | C | 0x65), "Ctrl + Shift + 숫자판 5");
+                A.Eq(HotKey.Name(HotKey.Alone(C | L)), "Ctrl + Alt"); A.Eq(HotKey.Name(0x15), "한/영"); A.Eq(HotKey.Name(6), "마우스 앞으로");
+                // the numbers are those of Windows.Forms
+                A.Eq(C, (int)System.Windows.Forms.Keys.Control); A.Eq(L, (int)System.Windows.Forms.Keys.Alt); A.Eq(H, (int)System.Windows.Forms.Keys.Shift);
+                Harness.Wipe();
+                var s = Config.Sanitize(null);
+                A.Eq(s.HotKeys.Sum(), 0, "none at first");
+                s.HotKeys = new[] { 0x78, 'M', HotKey.Alone(C | W), 5 };
+                Config.Write(s, Harness.TestKey);
+                A.Eq(string.Join(",", Config.Load(Harness.TestKey).HotKeys), string.Join(",", s.HotKeys));
+                var bad = Config.Sanitize(new Dictionary<string, object> { { "hotkey_power", 1 }, { "hotkey_duck", -5 }, { "hotkey_pause", "x" } });
+                A.Eq(bad.HotKeys.Sum(), 0, "a broken value takes no key");
+            });
+            T("shortcuts: what is pressed is told apart", () =>
+            {
+                const int C = HotKey.Ctrl, L = HotKey.Alt;
+                var k = new KeyTracker();
+                double now = 0;
+                Func<int, bool> none = vk => false;
+                Func<int, bool, int> e = (vk, down) => k.Event(vk, down, now += 0.05, none);
+                A.Eq(e('M', true), 'M'); A.Eq(e('M', true), 0, "held: once"); A.Eq(e('M', false), 0);
+                A.Eq(e(0xA2, true), 0); A.Eq(e('M', true), C | 'M'); A.Eq(e('M', false), 0); A.Eq(e(0xA2, false), 0, "Ctrl+M is not Ctrl");
+                A.Eq(e(0xA3, true), 0); A.Eq(e(0xA3, false), HotKey.Alone(C), "right Ctrl alone");
+                e(0x11, true); e(0x12, true); A.Eq(e(0x11, false), HotKey.Alone(C | L), "Ctrl+Alt alone"); A.Eq(e(0x12, false), 0, "once");
+                e(0x11, true); A.Eq(e(1, true), C | 1); e(1, false); A.Eq(e(0x11, false), 0, "Ctrl and a click is not Ctrl");
+                e(0x11, true); k.Spoil(); A.Eq(e(0x11, false), 0, "Ctrl and the wheel is not Ctrl");
+                A.Eq(e(0x76, false), C | 0x76, "a key another program took: only its release comes, maybe just after that of Ctrl"); now += 1; A.Eq(e(0x76, false), 0x76, "and without Ctrl");
+                // a release that was never heard (a window with administrator rights was in front)
+                e(0x11, true); now += 10; A.Eq(e('M', true), 'M', "Ctrl is up again");
+            });
+            T("normalize speed per app: saved, old settings keep the one they had", () =>
+            {
+                var old = Config.Sanitize(new Dictionary<string, object> { { "agc_release_ms", 1000 }, { "target_apps", new[] { "{\"name\":\"Spotify.exe\",\"agc_target\":-18}" } },
+                                                                          { "default_target", "{\"agc_target\":-20}" } });
+                A.Eq(old.TargetApps[0].AgcReleaseMs, 1000, "listed app"); A.Eq(old.AgcReleaseMs, 1000, "every other app");
+                Config.AddTarget(old, "Discord.exe", false);
+                A.Eq(old.TargetApps[1].AgcReleaseMs, 1000, "a new app starts from the default row");
+                old.TargetApps[0].AgcReleaseMs = 5000; old.TargetApps[1].AgcReleaseMs = 0;
+                Harness.Wipe();
+                Config.Write(old, Harness.TestKey);
+                var back = Config.Load(Harness.TestKey);
+                A.Eq(back.TargetApps[0].AgcReleaseMs, 5000); A.Eq(back.TargetApps[1].AgcReleaseMs, 0); A.Eq(back.AgcReleaseMs, 1000);
+                A.Eq(Config.Sanitize(new Dictionary<string, object> { { "target_apps", new[] { "{\"name\":\"a.exe\",\"agc_release_ms\":99999}" } } }).TargetApps[0].AgcReleaseMs, 15000, "clamped");
+            });
+            T("normalize speed per app: each app is raised at its own", () =>
+            {
+                var h = agc(s => s.AgcReleaseMs = 1500);
+                h.Target("Call.exe", t => { t.AgcOn = true; t.AgcTarget = -20; t.AgcReleaseMs = 300; });
+                h.Target("Music.exe", t => { t.AgcOn = true; t.AgcTarget = -20; t.AgcReleaseMs = 8000; });
+                FakeMeter a, b, c;
+                h.AddApp("Call.exe", 1, out a, sourceDb: -5); h.AddApp("Music.exe", 2, out b, sourceDb: -5); h.AddApp("Other.exe", 3, out c, sourceDb: -5);
+                h.Run(4);
+                foreach (string n in new[] { "call.exe", "music.exe", "other.exe" }) A.Near(h.St(n).AgcGain, -15, 0.5, n + " turned down alike");
+                a.SourceDb = b.SourceDb = c.SourceDb = -15;
+                h.Run(1.5);
+                double call = h.St("call.exe").AgcGain, other = h.St("other.exe").AgcGain, music = h.St("music.exe").AgcGain;
+                A.Greater(call, other + 2, "call faster than the rest"); A.Greater(other, music + 1, "music slower");
+                h.Run(60);
+                foreach (string n in new[] { "call.exe", "music.exe", "other.exe" }) A.Near(h.St(n).AgcGain, -5, 0.5, n + " gets there");
+            });
+            T("the folder tells apps with one exe name apart, an update or a temporary folder does not", () =>
+            {
+                A.Eq(Processes.FolderKey(@"D:\Games\WW\Client\"), @"d:\games\ww\client\");
+                A.Eq(Processes.FolderKey(@"C:\Discord\app-1.0.9175\"), Processes.FolderKey(@"C:\Discord\app-1.0.9180\"));
+                A.True(Processes.FolderKey(@"D:\Game1\") != Processes.FolderKey(@"D:\Game2\"), "a number that is part of the name");
+                A.Eq(Processes.FolderKey(@"C:\Users\a\AppData\Local\Temp\x81\"), ""); A.Eq(Processes.FolderKey(null), "");
+                A.True(Processes.FolderKey(Processes.Folder(AppInfo.OwnPid)) == Processes.FolderKey(System.IO.Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location) + "\\"), "this program");
+            });
+            // two games with the same exe name, played one after the other: "a" is measured before its volume, "b" is not
+            const string Same = "client-win64-shipping.exe";
+            Action<Harness, bool, double> play = (h, a, seconds) =>
+            {
+                FakeMeter m;
+                h.Scanner.Sessions.Clear(); h.Meters.Clear();
+                h.AddApp("Client-Win64-Shipping.exe", a ? 1 : 2, out m, 1.0, -14, 0.08, 0.1, a ? "a" : "b");
+                h.Scanner.Sessions[0].Folder = a ? @"d:\a\" : @"d:\b\";
+                m.PreFader = a;
+                var rnd = new Random(5);
+                for (double t = 0; t < seconds; t += 0.1) { m.SourceDb = -14 + (rnd.NextDouble() + rnd.NextDouble() + rnd.NextDouble() - 1.5) * 4.0; h.Run(0.1); }
+            };
+            Func<Action<Settings>, Harness> probing = extra =>
+            {
+                var h = agc(s => { s.SmoothVolume = true; s.AgcMinVolume = 1; if (extra != null) extra(s); });
+                h.ProbeEnabled = true; h.FixedLatencyS = 0.08; h.MeterWindowS = 0.1;
+                return h;
+            };
+            T("two games with the same exe name each get their own verdict", () =>
+            {
+                foreach (bool first in new[] { true, false })
+                {
+                    var h = probing(null);
+                    play(h, first, 120); play(h, !first, 120);
+                    A.Eq(string.Join(" ", h.S.PreFaderApps), Same + @"|d:\a\", "a"); A.Eq(string.Join(" ", h.S.FaderCheckedApps), Same + @"|d:\b\", "b");
+                    play(h, true, 10); double a = h.St(Same).AgcGain;
+                    play(h, false, 10); double b = h.St(Same).AgcGain;
+                    Console.WriteLine("      (same sound, a " + a.ToString("F1") + " dB, b " + b.ToString("F1") + " dB)");
+                    A.Near(a, -8, 1.5, "a at its target"); A.Near(b, a, 0.5, "b alike");      // (−6 for a steady sound; this one swings)
+                }
+            });
+            T("a verdict saved without a folder: kept, and the wrong one is found out", () =>
+            {
+                // the entry came from game a; game b must not be taken for one for ever
+                var h = probing(s => s.PreFaderApps = new List<string> { Same });
+                play(h, false, 120);
+                A.True(h.S.FaderCheckedApps.Contains(Same + @"|d:\b\") && h.S.PreFaderApps.Contains(Same), "b checked, a's entry kept");
+                play(h, true, 120);
+                A.Eq(string.Join(" ", h.S.PreFaderApps), Same + @"|d:\a\", "a's entry now has its folder");
+                // "follows its volume" goes to the first app of that name without asking again
+                var k = probing(s => s.FaderCheckedApps = new List<string> { "steam.exe", Same });
+                play(k, false, 5);
+                A.Eq(string.Join(" ", k.S.FaderCheckedApps), "steam.exe " + Same + @"|d:\b\", "taken over"); A.True(k.Saves > 0, "saved");
+                A.Eq(k.St(Same).ProbeDiffs.Count, 0, "no wiggle");
+                // saved and read back
+                Harness.Wipe();
+                Config.Write(h.S, Harness.TestKey);
+                A.Eq(Config.Load(Harness.TestKey).PreFaderApps[0], Same + @"|d:\a\");
+            });
+            T("a deleted verdict is found out again while the app plays", () =>
+            {
+                var h = probing(s => s.FaderCheckedApps = new List<string> { Same + @"|d:\a\" });       // wrong
+                play(h, true, 10);
+                A.Eq(h.S.PreFaderApps.Count, 0, "believed");
+                h.ForgetVerdict(Same + @"|d:\a\");
+                A.Eq(h.S.FaderCheckedApps.Count, 0);
+                play(h, true, 120);
+                A.Eq(string.Join(" ", h.S.PreFaderApps), Same + @"|d:\a\");
+                h.ForgetVerdict(Same + @"|d:\a\");
+                play(h, true, 120);
+                A.Eq(string.Join(" ", h.S.PreFaderApps), Same + @"|d:\a\", "also after it was decided in this run");
+            });
+            T("why it was reduced: who, which apps, how much; one record per talk", () =>
+            {
+                var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; s.ProtectedAudioSessionIds = new List<string> { "kept.exe|p-Kept.exe" }; });
+                h.S.DefaultTarget.ActiveOn = true; h.S.DefaultTarget.ActivePercent = 25;
+                var trig = h.Discord();
+                h.AddApp("Music.exe", 7, 1.0, -20); h.AddApp("Kept.exe", 8, 1.0, -20);
+                h.Run(5);
+                A.Eq(h.DuckLog.Count, 0, "nothing said yet");
+                trig.Level = -20; h.Run(4); trig.Level = -60; h.Run(3); trig.Level = -20; h.Run(2);
+                A.Eq(h.Ducked, 1, "a session left alone is not counted");
+                trig.Level = -60; h.Run(1);
+                A.Eq(h.DuckLog.Count, 1, "a short pause is the same talk");
+                var r = h.DuckLog[0];
+                A.Eq(string.Join(",", r.By), "Discord.exe"); A.Eq(string.Join(",", r.Most.Keys), "Music.exe");
+                A.Near(r.Most["Music.exe"], 12.04, 0.1, "25 %"); A.Near(r.End - r.Start, 9, 0.3, "seconds");
+                h.Run(AudioEngine.DuckLogGapS + 1); trig.Level = -20; h.Run(1);
+                A.Eq(h.DuckLog.Count, 2, "a new talk");
+                h.End(); h.Begin();
+                A.Eq(h.DuckLog.Count, 2, "kept while switched off and on");
+                for (int i = 0; i < 120; i++) { trig.Level = -60; h.Run(11, 0.25, 0.25); trig.Level = -20; h.Run(0.5, 0.25, 0.25); }
+                A.Eq(h.DuckLog.Count, 100, "bounded");
             });
 
             int failed = 0;

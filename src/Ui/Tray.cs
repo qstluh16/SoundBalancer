@@ -1,7 +1,8 @@
-﻿// The tray: icon coloured by what is going on, its menu, the small window, and "30분 쉬기".
+﻿// The tray: icon showing what is going on, its menu, the small window, and "30분 쉬기".
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Linq;
 using System.Windows.Forms;
@@ -29,9 +30,11 @@ namespace SoundBalancer
             pausedUntil = DateTime.Now.AddMinutes(PauseMinutes);
             WaitForPauseEnd();
             trayKind = -1;           // same icon as off, other text
-            ShowTray();
+            ShowPower();
             SetStatus("쉬는 중 · " + pausedUntil.ToString("tt h:mm", new CultureInfo("ko-KR")) + "에 다시 켭니다");
         }
+
+        void Rest() { if (Paused) ToggleMonitoring(); else Pause(); }
 
         /// <summary>By the clock: a timer of 30 minutes stands still while the computer sleeps.</summary>
         void WaitForPauseEnd()
@@ -111,12 +114,12 @@ namespace SoundBalancer
             tray.Text = AppInfo.Name + " · " + (Paused ? "쉬는 중" : new[] { "꺼짐", "켜짐", "지금 줄이는 중" }[kind]);
         }
 
-        /// <summary>The app's icon with its green tile in grey (off) or amber (reducing now).</summary>
+        /// <summary>The app's icon with its green tile in grey (off), or with an arrow down on it (reducing now).</summary>
         static Icon TrayIcon(int kind)
         {
             var icon = Ui.AppIconAt(SystemInformation.SmallIconSize);
             if (kind == 1) return icon;
-            Color to = Theme.H(kind == 0 ? "#66716A" : "#B87414");
+            Color to = Theme.H(kind == 0 ? "#66716A" : "#12924F");
             using (icon)
             using (var bitmap = Icon.FromHandle(icon.Handle).ToBitmap())
             {
@@ -124,9 +127,18 @@ namespace SoundBalancer
                     for (int x = 0; x < bitmap.Width; x++)
                     {
                         var p = bitmap.GetPixel(x, y);
-                        double white = Math.Max(0, Math.Min(1, (p.R - 18) / 237.0));      // the tile is #12924F, the drawing white
+                        double white = kind == 2 ? 0 : Math.Max(0, Math.Min(1, (p.R - 18) / 237.0));      // the tile is #12924F, the drawing white
                         Func<int, int> mix = c => (int)(c + (255 - c) * white);
                         bitmap.SetPixel(x, y, Color.FromArgb(p.A, mix(to.R), mix(to.G), mix(to.B)));
+                    }
+                if (kind == 2)
+                    using (var g = Graphics.FromImage(bitmap))
+                    using (var pen = new Pen(Color.White, bitmap.Width / 8f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    {
+                        float u = bitmap.Width / 16f;
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.DrawLine(pen, 8 * u, 3.5f * u, 8 * u, 12 * u);
+                        g.DrawLines(pen, new[] { new PointF(4.5f * u, 8.5f * u), new PointF(8 * u, 12 * u), new PointF(11.5f * u, 8.5f * u) });
                     }
                 return Icon.FromHandle(bitmap.GetHicon());       // three at most, kept
             }
@@ -199,17 +211,14 @@ namespace SoundBalancer
                 var S = main.S;
                 if (S.ActiveEnabled && S.ActiveStyle == "comp")
                 {
-                    box.Add(new Txt("줄이는 세기 (따로 정하지 않은 앱)", Theme.F(9.5f), Theme.Muted, Theme.Surface), Ui.P(0, 10, 0, 5));
-                    box.Add(new Segments("줄이는 세기", new[] { "약하게", "보통", "강하게", "넘지 않게" }, RatioIndex(S.DefaultTarget.ActiveRatio), i =>
-                    {
-                        S.DefaultTarget.ActiveRatio = Ratios[i];
-                        main.SaveSettings();
-                        main.BuildBody();
-                    }));
+                    var line = box.Add(new HBox(Theme.Surface), Ui.P(0, 12, 0, 0));
+                    line.Left(new Txt("줄이는 비율 (따로 정하지 않은 앱)", Theme.F(9.5f), Theme.Muted, Theme.Surface));
+                    line.Right(new Txt(":1", Theme.F(9), Theme.Muted, Theme.Surface), Ui.P(4, 0, 0, 0));
+                    line.Right(main.RatioBox(S.DefaultTarget, "그 밖의 앱", main.Rebuild));
                 }
                 var foot = box.Add(new HBox(Theme.Surface), Ui.P(0, 14, 0, 0));
                 foot.Right(new FlatButton("창 열기", () => { main.BeginInvoke(new Action(main.ShowWindow)); Close(); }, "line", Theme.F(10, true), 22, 7));
-                rest = foot.Left(new FlatButton(PauseMinutes + "분 쉬기", () => main.BeginInvoke(new Action(() => { if (main.Paused) main.ToggleMonitoring(); else main.Pause(); })), "line", Theme.F(10, true), 22, 7));
+                rest = foot.Left(new FlatButton(PauseMinutes + "분 쉬기", () => main.BeginInvoke(new Action(main.Rest)), "line", Theme.F(10, true), 22, 7));
                 Meters();
             }
 
@@ -291,7 +300,7 @@ namespace SoundBalancer
                     if (now - l.TextAt < 0.5) continue;
                     l.TextAt = now;
                     bool moved = Math.Abs(change) >= 0.5;
-                    l.Text.Set(l.App.Gr >= AppInfo.MaxGrDb - 0.1 ? "무음" : moved ? Change(change) : "그대로", moved ? Theme.Accent : Theme.Muted);
+                    l.Text.Set(l.App.Gr >= AppInfo.MaxGrDb - 0.1 ? "무음" : moved ? main.Change(change) : "그대로", moved ? Theme.Ink : Theme.Muted);
                 }
             }
         }

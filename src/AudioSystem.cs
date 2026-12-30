@@ -47,7 +47,7 @@ namespace SoundBalancer
     class SessionEntry
     {
         public IAudioSessionControl2 Ctl;
-        public string Sid = "", Device = "", Name = "", Ncf = "", Persistent = "";
+        public string Sid = "", Device = "", Name = "", Ncf = "", Persistent = "", Folder = "";     // Folder: Processes.FolderKey
         public int Pid;
         public bool Skip, Own;
         public int Tries;                  // skipped because it could not be read yet: asked again this often
@@ -449,7 +449,7 @@ namespace SoundBalancer
                 return new SessionEntry { Pid = 0, Name = "Windows 시스템 소리", Ncf = AppInfo.SystemSounds, Persistent = persistent, Vol = volume };
             string name = Processes.Name(pid, 0.5);      // a fresh look: Windows reuses process ids, and this name is kept
             if (name == null) return null;
-            return new SessionEntry { Pid = pid, Name = name, Ncf = AppInfo.Fold(name), Persistent = persistent, Vol = volume };
+            return new SessionEntry { Pid = pid, Name = name, Ncf = AppInfo.Fold(name), Persistent = persistent, Vol = volume, Folder = Processes.FolderKey(Processes.Folder(pid)) };
         }
 
         public List<SessionEntry> Scan()
@@ -571,10 +571,19 @@ namespace SoundBalancer
         }
 
         /// <summary>The folder of a process's exe with a trailing separator, or null when Windows won't tell.</summary>
-        static string Folder(int pid)
+        public static string Folder(int pid)
         {
             string path = ExePath(pid);
             return path != null ? System.IO.Path.GetDirectoryName(path).TrimEnd('\\') + "\\" : null;
+        }
+
+        /// <summary>Tells apps with the same exe name apart (many games are client-win64-shipping.exe): the folder, with
+        /// version numbers left out so that an updated app is still the same one. "": unknown, or unpacked anew into a
+        /// temporary folder at every start.</summary>
+        public static string FolderKey(string folder)
+        {
+            string f = AppInfo.Fold(folder);
+            return f.Contains(@"\temp\") ? "" : System.Text.RegularExpressions.Regex.Replace(f, @"\d+(\.\d+)+", "#");
         }
 
         static string ExePath(int pid)
