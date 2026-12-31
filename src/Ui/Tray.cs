@@ -290,7 +290,7 @@ namespace SoundBalancer
                     if (now - l.TextAt < 0.5) continue;
                     l.TextAt = now;
                     bool moved = Math.Abs(change) >= 0.5;
-                    l.Text.Set(l.App.Gr >= AppInfo.MaxGrDb - 0.1 ? "무음" : moved ? main.Change(change) : "그대로", moved ? Theme.Ink : Theme.Muted);
+                    l.Text.Set(l.App.Gr >= AppInfo.MaxGrDb - 0.1 ? "무음" : moved ? main.Change(change) + (l.App.Gr < 0.1 ? main.AtMost(l.App) : "") : "그대로", moved ? Theme.Ink : Theme.Muted);
                 }
             }
         }

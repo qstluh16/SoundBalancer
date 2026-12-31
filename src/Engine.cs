@@ -63,9 +63,21 @@ namespace SoundBalancer
         public double Base;
         public bool Muted;         // the user pulled the slider to 0: leave it there (Base keeps the volume from before)
         public double Volume { get { return Muted ? 0.0 : Base; } }     // what to put back
+        // The volumes we set in the last 6 to 12 s: Windows stores one of them, late, and opens the app with it next time.
+        double lo = 1, hi = 0, oldLo = 1, oldHi = 0, since = double.NegativeInfinity;
+        public double Low { get { return Math.Min(lo, oldLo); } }
+        public double High { get { return Math.Max(hi, oldHi); } }
+        public void Note(double volume, double now)
+        {
+            if (now - since > 6.0) { oldLo = lo; oldHi = hi; lo = 1; hi = 0; since = now; }
+            lo = Math.Min(lo, volume);
+            hi = Math.Max(hi, volume);
+        }
         public string Name, Persistent;
         public int Pid;
     }
+
+    class Settled { public double Volume, Low, High, Until; }
 
     class Ramp
     {
@@ -98,7 +110,9 @@ namespace SoundBalancer
         const double DefaultLatencyS = 0.07;
         const double RecheckS = 0.25;        // unchanged adjusted sessions: re-read the mixer this often
         const double AppsRefreshS = 10.0, AppsRetryS = 3.0, FamilyRefreshS = 10.0;
-        const double PendingKeepS = 7 * 24 * 3600;
+        const double PendingKeepS = 365 * 24 * 3600.0;     // an app opened once in a while must come back too
+        const int PendingMost = 200;
+        const double StoreS = 15.0;          // Windows stores a volume 3-5 s late: until then an app's next stream opens at the old one
         // normalize (Microsoft describes Windows' loudness equalization as "fast attack, slow decay"):
         const double NormAttackTauS = 0.3;   // the loudness estimate follows a louder stretch this quickly
         const double NormDownRate = 20.0;    // dB/s turning a louder app down
@@ -145,6 +159,7 @@ namespace SoundBalancer
         double masterRetryAt = -1e9, mastersAt = -1e9;
         string masterFail;
         public List<SessionEntry> SessionCache = new List<SessionEntry>();
+        readonly Dictionary<string, Settled> settled = new Dictionary<string, Settled>();     // by persistent id
         public Dictionary<string, OriginalVolume> OriginalVolumes = new Dictionary<string, OriginalVolume>();
         Dictionary<string, double> lastSet = new Dictionary<string, double>();
         Dictionary<string, double> lastFactor = new Dictionary<string, double>();
@@ -261,8 +276,11 @@ namespace SoundBalancer
         }
 
         // ── recovery journal ──
+        public int JournalWrites;
+
         public void SaveRecoveryJournal()
         {
+            JournalWrites++;
             double now = Clock.UnixNow;
             var items = new List<Dictionary<string, object>>();
             foreach (var kv in OriginalVolumes)
@@ -271,6 +289,7 @@ namespace SoundBalancer
                     { "instance_id", kv.Key }, { "process_name", kv.Value.Name }, { "persistent_id", kv.Value.Persistent },
                     { "volume", kv.Value.Volume }, { "saved_at", now } });
             }
+            masterKept = MasterLastDb.HasValue ? MasterBaseDb : null;
             if (Master != null && MasterLastDb.HasValue && MasterBaseDb.HasValue)
                 items.Add(new Dictionary<string, object> { { "master_device", Master.DeviceId }, { "master_db", MasterBaseDb.Value }, { "saved_at", now } });
             items.AddRange(PendingRestore);
@@ -322,17 +341,21 @@ namespace SoundBalancer
             try { sessions = GetScanner().Scan(); }
             catch { sessions = new List<SessionEntry>(); }     // audio not ready: keep them all for later
             int recovered = 0;
+            SessionCache = sessions;        // seen: the first scan must not take them for streams that just opened
             foreach (var sess in sessions)
             {
                 int index = MatchJournal(remaining, sess);
-                if (index < 0) continue;
+                if (index < 0)
+                {
+                    var was = JustPutBack(sess, new SessionEntry[0]);
+                    try { if (was != null && PutBack(sess, was)) recovered++; } catch { }
+                    continue;
+                }
                 var item = remaining[index];
                 remaining.RemoveAt(index);
                 try
                 {
-                    sess.Vol.Set((float)JNum(item, "volume", 1.0));
-                    recovered++;
-                    WriteDiagnostic("RECOVER", string.Format(CultureInfo.InvariantCulture, "app='{0}' volume={1:F4}", sess.Name, JNum(item, "volume", 1.0)));
+                    if (PutBack(sess, FromJournal(item))) recovered++;
                 }
                 catch { remaining.Add(item); }
             }
@@ -590,7 +613,8 @@ namespace SoundBalancer
         {
             var sc = GetScanner();
             var cache = sc.Scan();
-            var seenBefore = new HashSet<string>(SessionCache.Select(x => x.Sid));
+            var before = SessionCache;
+            var seenBefore = new HashSet<string>(before.Select(x => x.Sid));
             SessionCache = cache;
             double? own = sc.OwnVolume;
             var real = sc as SessionScanner;
@@ -606,6 +630,15 @@ namespace SoundBalancer
             foreach (var s in cache) AudioSessionNames[s.Ncf] = s.Name;
             var live = new HashSet<string>(cache.Select(s => s.Sid));
             bool dirty = false;
+            foreach (var sess in cache)
+            {
+                // An app we are adjusting opened another stream: Windows starts it at the volume we set, not the user's.
+                if (seenBefore.Contains(sess.Sid) || OriginalVolumes.ContainsKey(sess.Sid)) continue;
+                var known = SameApp(sess.Persistent, sess.Sid);
+                if (known == null || known.Muted) continue;
+                OriginalVolumes[sess.Sid] = new OriginalVolume { Vol = sess.Vol, Base = known.Base, Name = sess.Name, Pid = sess.Pid, Persistent = sess.Persistent };
+                dirty = true;
+            }
             foreach (string sid in OriginalVolumes.Keys.Where(k => !live.Contains(k)).ToList())
             {
                 // The session vanished while lowered: the app closed, or its device was switched/unplugged.
@@ -619,7 +652,8 @@ namespace SoundBalancer
                 // closed is accepted without an error and not kept: the app would open lowered, and the next duck
                 // would take that as its original (the volume shrank a little more every time). So always put it
                 // back once more when the app (or the device) comes back.
-                AddPending(sid, entry.Name, entry.Persistent, target);
+                // (not while another stream of it is still open: that one is put back itself)
+                if (SameApp(entry.Persistent, sid) == null) AddPending(sid, entry, target);
                 WriteSessionDiagnostic("VANISHED", entry.Pid, entry.Name, sid, target, restored ? "restored, kept until it opens again" : "pending");
                 lastSet.Remove(sid);
                 lastFactor.Remove(sid);
@@ -628,21 +662,26 @@ namespace SoundBalancer
                 activeTouched.Remove(sid);
                 dirty = true;
             }
-            if (PendingRestore.Count > 0)
+            if (WaitingToPutBack)
             {
+                foreach (string gone in settled.Where(x => Now() > x.Value.Until).Select(x => x.Key).ToList()) settled.Remove(gone);
                 foreach (var sess in cache)
                 {
                     // only a session that just appeared: an app that opened again (or a device that came back),
                     // never another session of the same app that kept running
                     if (OriginalVolumes.ContainsKey(sess.Sid) || seenBefore.Contains(sess.Sid)) continue;
                     int index = MatchJournal(PendingRestore, sess);
-                    if (index < 0) continue;
+                    if (index < 0)
+                    {
+                        var was = JustPutBack(sess, before.Where(x => live.Contains(x.Sid)));
+                        try { if (was != null) PutBack(sess, was); } catch { }
+                        continue;
+                    }
                     var item = PendingRestore[index];
                     PendingRestore.RemoveAt(index);
                     try
                     {
-                        sess.Vol.Set((float)JNum(item, "volume", 1.0));
-                        WriteSessionDiagnostic("RECOVER", sess.Pid, sess.Name, sess.Sid, JNum(item, "volume", 1.0), "came back");
+                        PutBack(sess, FromJournal(item));
                     }
                     catch { PendingRestore.Add(item); }
                     dirty = true;
@@ -651,6 +690,12 @@ namespace SoundBalancer
             if (Now() - mastersAt >= 3.0) RestoreMasters();
             foreach (string sid in baseCache.Keys.Where(k => !live.Contains(k)).ToList()) baseCache.Remove(sid);
             if (dirty) SaveRecoveryJournal();
+        }
+
+        /// <summary>The adjusted volume of another stream of the same app on the same device, or null.</summary>
+        OriginalVolume SameApp(string persistent, string exceptSid)
+        {
+            return string.IsNullOrEmpty(persistent) ? null : OriginalVolumes.Where(o => o.Key != exceptSid && o.Value.Persistent == persistent).Select(o => o.Value).FirstOrDefault();
         }
 
         /// <summary>Returns the app's config with allowed flags, or null when the app is never touched.</summary>
@@ -1101,6 +1146,7 @@ namespace SoundBalancer
         void UpdateMaster(double room)
         {
             if (Master == null) return;
+            KeepMaster();               // the user may have moved it
             double need = 0.0;
             foreach (var st in State.Values)
                 if (st.OnMaster) need = Math.Max(need, st.AgcGain - st.Headroom);
@@ -1122,7 +1168,15 @@ namespace SoundBalancer
                 }
             }
             catch (Exception e) { WriteDiagnostic("MASTER_FAIL", e.Message); }
-            SaveRecoveryJournal();
+            KeepMaster();
+        }
+
+        double? masterKept;         // the user's master volume as the journal has it
+
+        /// <summary>Only what a restore needs: writing all records at every step of the master was 17 times a second.</summary>
+        void KeepMaster()
+        {
+            if ((MasterLastDb.HasValue ? MasterBaseDb : null) != masterKept) SaveRecoveryJournal();
         }
 
         void ReleaseMaster()
@@ -1460,7 +1514,8 @@ namespace SoundBalancer
             var vol = sess.Vol;
             OriginalVolume entry;
             OriginalVolumes.TryGetValue(sid, out entry);
-            if (Math.Abs(factor - 1.0) < 0.0005)
+            // (under 1 % is inside the dead band below: not worth starting, only to let go and write the journal again)
+            if (Math.Abs(factor - 1.0) < (entry == null ? 0.01 : 0.0005))
             {
                 if (entry == null) return false;     // nothing to undo (a restore glide may still be finishing)
                 double target = RestoreTarget(sid, entry.Volume);
@@ -1477,6 +1532,7 @@ namespace SoundBalancer
                     Ramps.Remove(sid);
                     try { vol.Set((float)target); } catch { }
                 }
+                Settle(entry, target);
                 OriginalVolumes.Remove(sid);
                 lastSet.Remove(sid);
                 lastFactor.Remove(sid);
@@ -1487,7 +1543,11 @@ namespace SoundBalancer
             double previousFactor, checkedAt;
             if (entry != null && lastFactor.TryGetValue(sid, out previousFactor) && Math.Abs(previousFactor - factor) < 1e-4
                 && !Ramps.ContainsKey(sid) && now - (lastCheck.TryGetValue(sid, out checkedAt) ? checkedAt : -1e9) < RecheckS)
+            {
+                double still;
+                if (lastSet.TryGetValue(sid, out still)) entry.Note(still, now);
                 return false;    // nothing changed since the last look; check the slider again shortly
+            }
             double current;
             try { current = vol.Get(); } catch { return false; }
             lastCheck[sid] = now;
@@ -1520,25 +1580,29 @@ namespace SoundBalancer
                 if (entry.Muted || (hasLast && Math.Abs(current - last) > 0.015 && prevFactor > 0.01))
                 {
                     entry.Muted = false;
-                    // The user moved the mixer slider while we were adjusting: adopt it as the new base.
-                    entry.Base = Math.Min(1.0, current / prevFactor);
+                    // The user moved the mixer slider while we were adjusting: adopt it as the new base. On a raised
+                    // app the slider is the volume they want back, not that divided by our gain.
+                    entry.Base = Math.Min(1.0, current / Math.Min(1.0, prevFactor));
                     dirty = true;
                 }
             }
             double targetVolume = Math.Max(0.0, Math.Min(1.0, entry.Base * factor));
             // dead band of about 0.1 dB (an absolute step was several dB at low volumes and could leave a fade short)
-            if (Math.Abs(current - targetVolume) > Math.Max(0.0003, targetVolume * 0.01)) current = MoveVolume(sid, vol, current, targetVolume);
+            // (nobody hears a silent app move: no glide, and only steps of 0.5 dB)
+            if (Math.Abs(current - targetVolume) > Math.Max(0.0003, targetVolume * (sess.Active ? 0.01 : 0.06))) current = MoveVolume(sid, vol, current, targetVolume, sess.Active);
             else Ramps.Remove(sid);
             lastSet[sid] = current;
             lastFactor[sid] = factor;
+            entry.Note(current, now);
+            entry.Note(targetVolume, now);
             return dirty;
         }
 
         /// <summary>Set a session volume. With smooth mode on, glide there in small steps until the next tick instead of
         /// jumping once per tick (the jumps can be heard as clicks). Returns the value set now.</summary>
-        double MoveVolume(string sid, IVolume vol, double current, double target)
+        double MoveVolume(string sid, IVolume vol, double current, double target, bool heard = true)
         {
-            if (!S.SmoothVolume)
+            if (!S.SmoothVolume || !heard)
             {
                 Ramps.Remove(sid);
                 try { vol.Set((float)target); return target; }
@@ -1603,15 +1667,54 @@ namespace SoundBalancer
 
         /// <summary>Remember to put an app's volume back when it (or its device) appears again. One per app session
         /// identity, so a journal never grows with every close.</summary>
-        void AddPending(string sid, string name, string persistent, double volume)
+        void AddPending(string sid, OriginalVolume entry, double volume)
         {
+            string name = entry.Name, persistent = entry.Persistent;
             string ncf = AppInfo.Fold(name);
             PendingRestore.RemoveAll(i => AppInfo.Fold(JStr(i, "process_name")) == ncf &&
                                           (JStr(i, "instance_id") == sid || (persistent != "" && JStr(i, "persistent_id") == persistent)));
             PendingRestore.Add(new Dictionary<string, object> {
                 { "instance_id", sid }, { "process_name", name }, { "persistent_id", persistent },
-                { "volume", volume }, { "saved_at", Clock.UnixNow } });
+                { "volume", volume }, { "low", entry.Low }, { "high", entry.High }, { "saved_at", Clock.UnixNow } });
+            if (PendingRestore.Count > PendingMost) PendingRestore.Remove(PendingRestore.First(i => !i.ContainsKey("master_db")));
         }
+
+        /// <summary>An app's volume was just put back, but Windows may still open its next stream at the one we had set.</summary>
+        void Settle(OriginalVolume entry, double volume)
+        {
+            if (!string.IsNullOrEmpty(entry.Persistent) && !entry.Muted)
+                settled[entry.Persistent] = new Settled { Volume = volume, Low = entry.Low, High = entry.High, Until = Now() + StoreS };
+        }
+
+        /// <summary>Put a stream that just opened at a volume of ours back to the user's. One the user has set since is left alone.</summary>
+        bool PutBack(SessionEntry sess, Settled was)
+        {
+            settled[sess.Persistent] = was;
+            double current = sess.Vol.Get();
+            if (was.High >= was.Low && (current < was.Low - 0.015 || current > was.High + 0.015)) return false;
+            sess.Vol.Set((float)was.Volume);
+            WriteSessionDiagnostic("RECOVER", sess.Pid, sess.Name, sess.Sid, was.Volume, "opened at " + current.ToString("F4", CultureInfo.InvariantCulture));
+            return true;
+        }
+
+        /// <summary>(records of older versions and of a crash have no range: always put back)</summary>
+        Settled FromJournal(Dictionary<string, object> item)
+        {
+            return new Settled { Volume = JNum(item, "volume", 1.0), Low = JNum(item, "low", 0.0), High = JNum(item, "high", 1.0), Until = Now() + StoreS };
+        }
+
+        /// <summary>What a new stream of an app put back a moment ago should have, or null.</summary>
+        Settled JustPutBack(SessionEntry sess, IEnumerable<SessionEntry> before)
+        {
+            Settled was;
+            if (string.IsNullOrEmpty(sess.Persistent) || !settled.TryGetValue(sess.Persistent, out was) || Now() > was.Until) return null;
+            // the user may have moved the slider of the stream that was open already
+            var other = before.FirstOrDefault(x => x.Persistent == sess.Persistent && !Ramps.ContainsKey(x.Sid));
+            if (other != null) { try { was.Volume = other.Vol.Get(); } catch { } }
+            return was;
+        }
+
+        public bool WaitingToPutBack { get { return PendingRestore.Count > 0 || settled.Count > 0; } }
 
         /// <summary>Put every lowered session back. One whose app already quit (e.g. Windows closed the game a moment
         /// before this program while shutting down) does not keep the volume, so it is put back at its next start.</summary>
@@ -1628,9 +1731,10 @@ namespace SoundBalancer
                 double target = toRestoreTarget ? RestoreTarget(kv.Key, e.Volume) : e.Volume;
                 bool ok;
                 try { e.Vol.Set((float)target); ok = true; } catch { ok = false; }
+                Settle(e, target);
                 if (!ok || live == null || !live.Contains(kv.Key))
                 {
-                    AddPending(kv.Key, e.Name, e.Persistent, target);
+                    AddPending(kv.Key, e, target);
                     WriteSessionDiagnostic("VANISHED", e.Pid, e.Name, kv.Key, target, "closed before this program: put back at its next start");
                 }
             }

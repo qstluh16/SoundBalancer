@@ -102,6 +102,7 @@ namespace SoundBalancer
             BuildBody();
             int recovered = E.RecoverInterruptedVolumes();
             if (recovered > 0) SetStatus("이전 실행에서 조절된 음량을 " + recovered + "개 오디오 세션에서 복귀시켰습니다.");
+            Ui.After(1000, WatchWhileOff);
             Ui.After(8000, TrimMemory);     // start-up-only code and data are not needed afterwards
             var handle = Handle;            // so BeginInvoke works while hidden in the tray
         }
@@ -413,6 +414,14 @@ namespace SoundBalancer
             if (!Start(true)) SetStatus(Missing() ?? "다시 켜지 못했습니다. 왼쪽 아래 스위치를 눌러 보세요.");
         }
 
+        /// <summary>Switched off or on a break: an app that had closed while turned down still gets its volume back when it opens.</summary>
+        void WatchWhileOff()
+        {
+            if (quitting) return;
+            if (!E.Running && E.WaitingToPutBack) { try { E.ScanSessions(); } catch { } }     // no audio right now: tried again
+            Ui.After(1000, WatchWhileOff);
+        }
+
         void CheckAudio()
         {
             if (!E.Running) { tickTimer.Stop(); return; }
@@ -548,8 +557,11 @@ namespace SoundBalancer
             double heard = live ? Math.Min(0, st.Input) : AppInfo.MeterFloorDb, gain = live ? st.AgcGain : 0;
             double left = Math.Max(AppInfo.MeterFloorDb, Math.Min(0, heard + gain));
             bool moved = Math.Abs(gain) >= 0.5;
-            Put(row, heard, left, live ? moved ? Change(gain) : "그대로" : !on ? "대기 중" : row.Ncf != null && E.Unheard(row.Ncf) ? CannotHear : "지금 조용함", moved);
+            Put(row, heard, left, live ? moved ? Change(gain) + AtMost(st) : "그대로" : !on ? "대기 중" : row.Ncf != null && E.Unheard(row.Ncf) ? CannotHear : "지금 조용함", moved);
         }
+
+        /// <summary>Said after a raise that has reached the end (the app's volume is at 100 %).</summary>
+        string AtMost(AppState st) { return st.HeadroomKnown && st.AgcGain >= 0.5 && st.AgcGain >= st.AgcCeiling - 0.1 ? " · 최대" : ""; }
 
         /// <summary>By how much, in the unit of the settings.</summary>
         string Change(double change) { return F0(Math.Abs(change)) + " " + E.ChangeUnit() + " " + (change < 0 ? "줄임" : "키움"); }

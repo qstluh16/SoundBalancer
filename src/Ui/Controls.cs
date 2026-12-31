@@ -1053,11 +1053,13 @@ namespace SoundBalancer
         {
             if (Math.Abs(heardDb - heard) < 0.4 && Math.Abs(leftDb - left) < 0.4) return;
             int lo = X(Math.Min(heard, left)), hi = X(Math.Max(heard, left));
+            bool turned = left > heard != leftDb > heardDb;      // raised and lowered look different
             heard = heardDb;
             left = leftDb;
             int lo2 = X(Math.Min(heard, left)), hi2 = X(Math.Max(heard, left));
             // only the part that changed is drawn anew
             int from = lo != lo2 ? Math.Min(lo, lo2) : Math.Min(hi, hi2), to = hi != hi2 ? Math.Max(hi, hi2) : Math.Max(lo, lo2);
+            if (turned) { from = Math.Min(lo, lo2); to = Math.Max(hi, hi2); }
             Invalidate(new Rectangle(from - 2, 0, to - from + 4, Height));
         }
 
@@ -1077,7 +1079,7 @@ namespace SoundBalancer
                 Strip(g, Pad, Width - Pad, ty, th, Theme.Track);
                 Strip(g, Pad, at, ty, th, Theme.Level);
                 Strip(g, Pad, Width - Pad, my, mh, Theme.Track);
-                Strip(g, Pad, hi, my, mh, Theme.Faint);
+                Strip(g, Pad, hi, my, mh, left > heard ? Theme.Level : Theme.Faint);
                 Strip(g, Pad, lo, my, mh, Theme.Muted);
                 using (var b = new SolidBrush(Dim(Theme.Level))) g.FillEllipse(b, at - k / 2, ty + th / 2 - k / 2, k, k);
             }
@@ -1092,14 +1094,21 @@ namespace SoundBalancer
                     g.FillPath(bg, path);
                     g.SetClip(path);
                     g.FillRectangle(solid, 0, y, lo, h);
-                    if (hi > lo)
+                    if (left > heard) using (var raised = new SolidBrush(Dim(Theme.Level))) g.FillRectangle(raised, lo, y, hi - lo, h);
+                    else if (hi > lo)
                     {
                         g.IntersectClip(new Rectangle(lo, y, hi - lo, h));
                         using (var stripe = new Pen(Dim(Theme.Faint), Theme.Px(2)))
                             for (int x = -h; x < hi + h; x += Theme.Px(7)) g.DrawLine(stripe, x, y + h, x + h, y);
                         g.SetClip(path);
                     }
-                    if (handle) using (var line = new SolidBrush(Dim(Mark))) g.FillRectangle(line, Math.Max(0, Math.Min(Width - Theme.Px(3), X(value) - Theme.Px(1))), y, Theme.Px(3), h);
+                    if (handle)
+                    {
+                        // a gap on both sides: a green mark would vanish on the green of a raised part
+                        int at = Math.Max(0, Math.Min(Width - Theme.Px(3), X(value) - Theme.Px(1))), gap = Math.Max(1, Theme.Px(1.5));
+                        using (var around = new SolidBrush(BackColor)) g.FillRectangle(around, at - gap, y, Theme.Px(3) + 2 * gap, h);
+                        using (var line = new SolidBrush(Dim(Mark))) g.FillRectangle(line, at, y, Theme.Px(3), h);
+                    }
                     g.ResetClip();
                 }
             }

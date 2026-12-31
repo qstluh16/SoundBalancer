@@ -85,7 +85,8 @@ namespace SoundBalancer.Tests
             return Sessions.ToList();
         }
         public double? OwnVolume { get { return Own; } }
-        public string DefaultDevice { get { return null; } }
+        public string DefaultId;
+        public string DefaultDevice { get { return DefaultId; } }
     }
 
     /// <summary>Post-fader meter: source level + applied volume, seen `lag` late, averaged over `window`,
@@ -1396,6 +1397,122 @@ namespace SoundBalancer.Tests
                     A.Eq(h.PendingRestore.Count, 0, "nothing left over");
                 });
             }
+            T("another stream of an app that is turned down keeps the app's own volume", () =>
+            {
+                // Windows opens it at the volume we set; that was taken for the user's and stayed for good
+                foreach (bool sameScan in new[] { false, true })
+                {
+                    var h = new Harness(s => { s.AgcEnabled = true; s.DefaultTarget.AgcOn = true; s.DefaultTarget.AgcTarget = -20; });
+                    FakeMeter m;
+                    var first = h.AddApp("brave.exe", 5, out m, 1.0, -15.4, sid: "old");
+                    h.Run(8);
+                    var old = h.Scanner.Sessions[0];
+                    double cut = first.V;
+                    A.True(cut < 0.7, "turned down");
+                    if (sameScan) h.CloseApp("brave.exe");
+                    var second = h.AddApp("brave.exe", 6, out m, cut, -15.4, sid: "new");
+                    h.Run(1);
+                    A.Places(h.OriginalVolumes["new"].Base, 1.0, 3, "the user's volume is known");
+                    if (!sameScan) { h.Scanner.Sessions.Remove(old); h.Meters.Remove(5); }
+                    h.Run(5);
+                    A.Places(second.V, cut, 1, "still turned down as much");
+                    A.Eq(h.PendingRestore.Count, 0, "nothing to put back later: the app is still open");
+                    h.Restore();
+                    A.Places(second.V, 1.0, 3, "back to the user's volume");
+                }
+            });
+            Action<Settings> toTwenty = s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; s.DefaultTarget.ActiveOn = true; s.DefaultTarget.ActivePercent = 20; };
+            T("volume put back a moment ago: a stream that opens at the old one is put back too", () =>
+            {
+                // Windows stores a volume 3-5 s late
+                var h = duck(toTwenty);
+                var trig = h.Discord(level: -20);
+                FakeMeter m;
+                var first = h.AddApp("Game.exe", 5, out m, sid: "s1");
+                h.Run(20);
+                double low = first.V;
+                trig.Level = -60; h.Run(1);
+                A.Places(first.V, 1.0, 3);
+                var second = h.AddApp("Game.exe", 5, out m, low, sid: "s2");
+                h.Run(1);
+                A.Places(second.V, 1.0, 3, "second stream");
+                first.V = 0.5; h.Run(0.5);          // the user turns the app down
+                var third = h.AddApp("Game.exe", 5, out m, low, sid: "s3");
+                h.Run(1);
+                A.Places(third.V, 0.5, 3, "the slider the user has just moved counts");
+                trig.Level = -20; h.Run(3); h.End();
+                A.Places(second.V, 1.0, 3, "after closing this program");
+                A.Places(first.V, 0.5, 3); A.Places(third.V, 0.5, 3);
+            });
+            T("an app closed while turned down opens again with two streams", () =>
+            {
+                foreach (bool running in new[] { true, false })
+                    foreach (double gap in new[] { 0.0, 1.0 })
+                    {
+                        string what = "running " + running + ", gap " + gap;
+                        var h = duck(toTwenty);
+                        var trig = h.Discord(level: -20);
+                        FakeMeter m;
+                        h.AddApp("Game.exe", 5, out m, sid: "s1");
+                        h.Run(6);
+                        double low = h.CloseApp("Game.exe");
+                        h.Run(1); trig.Level = -60; h.Run(2);
+                        if (!running) h.End();              // switched off: the window keeps looking while something waits
+                        Action<double> pass = s => { if (running) h.Run(s); else { h.ClockF.T += s; A.True(h.WaitingToPutBack, "waiting"); h.ScanSessions(); } };
+                        var a = h.AddApp("Game.exe", 6, out m, low, sid: "s2");
+                        if (gap > 0) pass(gap);
+                        var b = h.AddApp("Game.exe", 6, out m, low, sid: "s3");
+                        pass(1);
+                        A.Places(a.V, 1.0, 3, what + ": first stream");
+                        A.Places(b.V, 1.0, 3, what + ": second stream");
+                        A.Eq(h.PendingRestore.Count, 0, what);
+                    }
+            });
+            T("next start: put back after weeks, but not over the user's own volume", () =>
+            {
+                foreach (double opened in new[] { 0.2, 0.4 })
+                {
+                    var h = duck(toTwenty);
+                    h.Discord(level: -20);
+                    FakeMeter m;
+                    h.AddApp("Game.exe", 5, out m, sid: "s1");
+                    h.Run(20); h.CloseApp("Game.exe"); h.Run(1); h.End();
+                    var saved = Config.LoadJournal(h.RegPath);
+                    A.Eq(saved.Count, 1);
+                    saved[0]["saved_at"] = Clock.UnixNow - 60 * 86400.0;
+                    Config.WriteJournal(saved, h.RegPath);
+                    var next = new Harness(null, false);
+                    var app = next.AddApp("Game.exe", 6, out m, opened, sid: "s2");
+                    next.RecoverInterruptedVolumes();
+                    A.Places(app.V, opened == 0.2 ? 1.0 : 0.4, 3, "opened at " + opened);
+                    A.Eq(next.PendingRestore.Count, 0);
+                }
+            });
+            T("after a crash two streams get back each its own volume", () =>
+            {
+                var h = duck(toTwenty);
+                h.Discord(level: -20);
+                FakeMeter m;
+                var a = h.AddApp("Game.exe", 5, out m, 1.0, sid: "s1"); var b = h.AddApp("Game.exe", 5, out m, 0.5, sid: "s2");
+                h.Run(6);
+                var next = new Harness(null, false);
+                next.Scanner.Sessions.AddRange(h.Scanner.Sessions);
+                next.RecoverInterruptedVolumes();
+                next.Run(1);
+                A.Places(a.V, 1.0, 3); A.Places(b.V, 0.5, 3);
+            });
+            T("slider moved while the app is raised: that volume comes back", () =>
+            {
+                var h = new Harness(s => { s.AgcEnabled = true; s.DefaultTarget.AgcOn = true; s.DefaultTarget.AgcTarget = -10; });
+                FakeMeter m;
+                var app = h.AddApp("Game.exe", 5, out m, 0.4, sid: "s1");
+                h.Run(20);
+                A.Places(app.V, 1.0, 2, "raised to the end");
+                app.V = 0.8; h.Run(0.5);
+                A.Places(h.OriginalVolumes["s1"].Base, 0.8, 3);
+                h.End();
+                A.Places(app.V, 0.8, 3);
+            });
             T("Windows shutting down: the game quit just before this program", () =>
             {
                 var h = duck(s => { s.ActiveStyle = "duck"; s.RestoreHoldMs = 0; });
@@ -1945,6 +2062,35 @@ namespace SoundBalancer.Tests
                 h.FakeMasterVol.Broken = h.Unplugged = false;
                 return h;
             };
+            T("raised master: few writes, silent apps move seldom, all comes back", () =>
+            {
+                var h = new Harness(s => { s.AgcEnabled = true; s.DefaultTarget.AgcOn = true; s.DefaultTarget.AgcTarget = -20; s.DefaultTarget.AgcReleaseMs = 1000; s.AgcMasterBoost = true; s.AgcMasterBoostMaxDb = 20; });
+                FakeMeter loud, none;
+                h.AddApp("music.exe", 1, out loud, sourceDb: -30, sid: "m");
+                var silent = h.AddApp("steam.exe", 2, out none, 0.8, -80, sid: "s");
+                h.Scanner.Sessions[1].Active = false;
+                h.Scanner.DefaultId = "dev";
+                h.Run(10);
+                int moves = silent.Log.Count, steps = h.FakeMasterVol.Log.Count, writes = h.JournalWrites;
+                var rnd = new Random(3);
+                for (int i = 0; i < 60; i++)
+                {
+                    loud.SourceDb = -34 + rnd.Next(9); h.Run(0.5);
+                    A.True(Math.Abs(Db(silent.V / 0.8) + h.MasterBoost) < 1.6, "a silent app is kept level: " + Db(silent.V / 0.8) + " / " + h.MasterBoost);
+                }
+                A.True(h.FakeMasterVol.Log.Count - steps > 200, "the master moved");
+                A.True(h.JournalWrites - writes <= 4, "journal written " + (h.JournalWrites - writes) + " times");
+                A.True(silent.Log.Count - moves < 30 * 12, "silent app moved " + (silent.Log.Count - moves) + " times in 30 s");
+                h.FakeMasterVol.Db -= 5; h.Run(0.2);            // the user turns the master down: that must be on record at once
+                double kept;
+                Config.TryDouble(Config.LoadJournal(h.RegPath).First(x => x.ContainsKey("master_db"))["master_db"], out kept);
+                A.Near(kept, -25.0, 0.6, "the user's new master volume");
+                h.Scanner.Sessions[1].Active = true; h.Run(0.3);
+                A.True(Math.Abs(Db(silent.V / 0.8) + h.MasterBoost) < 1.6, "level when it starts to play");
+                h.End();
+                A.Places(silent.V, 0.8, 3); A.Near(h.FakeMasterVol.Db, -25.0, 0.6);
+                A.Eq(Config.LoadJournal(h.RegPath).Count, 0);
+            });
             T("raised master: headphones unplugged and plugged back in", () =>
             {
                 var h = raisedThenGone(x => { });
