@@ -267,9 +267,7 @@ mod tests {
     #[ignore]
     fn downloads_release() {
         let j = get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), 2_000_000).unwrap();
-        let j = String::from_utf8_lossy(&j).replace("/SoundBalancer-", "/SoundBalancerRust-");   // 지금은 C# 판만 올라가 있음
-        let mut r = newer(&j, "0.0.1").unwrap().unwrap();
-        r.url = r.url.replace("/SoundBalancerRust-", "/SoundBalancer-");
+        let r = newer(&String::from_utf8_lossy(&j), "0.0.1").unwrap().unwrap();
         let data = get(&r.url, r.size).unwrap();
         assert_eq!((data.len(), sha256(&data)), (r.size, r.sha));
         assert!(get(&r.url, 1000).is_err());
