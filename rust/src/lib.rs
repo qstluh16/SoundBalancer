@@ -1,0 +1,20 @@
+pub mod app;
+pub mod audio;
+pub mod capture;
+pub mod config;
+pub mod dialogs;
+pub mod dsp;
+pub mod engine;
+pub mod gfx;
+pub mod json;
+pub mod keys;
+pub mod manual;
+pub mod mini;
+pub mod pages;
+pub mod startup;
+pub mod sys;
+pub mod ui;
+pub mod updater;
+pub mod whylog;
+#[cfg(test)]
+mod tests;

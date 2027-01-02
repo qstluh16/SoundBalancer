@@ -21,7 +21,7 @@ namespace SoundBalancer
         //   MINOR — adds something and keeps all of the above working: a new feature, option or readout.
         //   PATCH — fixes bugs (including wrong behaviour), speed-ups, wording; nothing new to learn.
         // A fix that corrects wrong measurements is still PATCH (nothing valid is lost); say so in the notes.
-        public const string Version = "1.6.2";      // while working on it: the last released number + b
+        public const string Version = "1.6.2b";      // while working on it: the last released number + b
         public static readonly string Title = Name + " v" + Version;
         public const string RunValueName = "SoundBalancer";
         public static readonly string[] LegacyRunValueNames = { "SoundDucker" };
@@ -32,7 +32,7 @@ namespace SoundBalancer
         public const double DefaultTriggerThreshold = -40.0;
         public const double DefaultMicThreshold = -45.0;
         public const double MeterFloorDb = -60.0;
-        public const int MinReleaseMs = 0, MaxReleaseMs = 15000, DefaultReleaseMs = 1500;   // normalize release time
+        public const int MinReleaseMs = 0, MaxReleaseMs = 15000, DefaultReleaseMs = 1500, DefaultAttackMs = 200;   // normalize: raising and turning down
         public static readonly int OwnPid = System.Diagnostics.Process.GetCurrentProcess().Id;
         // Any copy of this program (old or new build, Python or C#) counts as "this program".
         // Compared without spaces, dots, _ and -: GitHub turns the spaces of a file name into dots.
@@ -192,6 +192,7 @@ namespace SoundBalancer
         public bool AgcOn = true;
         public double AgcTarget = -20.0;
         public int AgcReleaseMs = AppInfo.DefaultReleaseMs;   // normalize: time to raise a quieter app by about 4 dB
+        public int AgcAttackMs = AppInfo.DefaultAttackMs;     // normalize: time to turn a louder app down by about 4 dB
         public bool InDuck = true, InAgc = true;   // which of the two lists show this app; the other one treats it like any unlisted app
 
         public TargetCfg Clone() { return (TargetCfg)MemberwiseClone(); }
@@ -208,6 +209,7 @@ namespace SoundBalancer
             d["agc_on"] = AgcOn;
             d["agc_target"] = AgcTarget;
             if (Name != null) d["agc_release_ms"] = AgcReleaseMs;      // the default row's is a setting of its own
+            d["agc_attack_ms"] = AgcAttackMs;
             d["in_duck"] = InDuck;
             d["in_agc"] = InAgc;
             return d;
@@ -397,6 +399,7 @@ namespace SoundBalancer
             t.AgcOn = item.ContainsKey("agc_on") ? Truthy(item["agc_on"]) : b.AgcOn;
             t.AgcTarget = ClampD(item.ContainsKey("agc_target") ? item["agc_target"] : b.AgcTarget, -60, 0);
             t.AgcReleaseMs = ClampI(item.ContainsKey("agc_release_ms") ? item["agc_release_ms"] : b.AgcReleaseMs, AppInfo.MinReleaseMs, AppInfo.MaxReleaseMs, b.AgcReleaseMs);
+            t.AgcAttackMs = ClampI(item.ContainsKey("agc_attack_ms") ? item["agc_attack_ms"] : b.AgcAttackMs, AppInfo.MinReleaseMs, AppInfo.MaxReleaseMs, b.AgcAttackMs);
             t.InDuck = !item.ContainsKey("in_duck") || Truthy(item["in_duck"]);
             t.InAgc = !item.ContainsKey("in_agc") || Truthy(item["in_agc"]);
             t.Name = item.ContainsKey("name") ? Str(item["name"]) : null;
@@ -427,6 +430,7 @@ namespace SoundBalancer
                 t.InAgc = t.AgcOn = true;
                 t.AgcTarget = d.AgcTarget;
                 t.AgcReleaseMs = d.AgcReleaseMs;
+                t.AgcAttackMs = d.AgcAttackMs;
             }
             return true;
         }

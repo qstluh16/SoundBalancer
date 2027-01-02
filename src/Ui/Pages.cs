@@ -121,7 +121,7 @@ namespace SoundBalancer
                 rows.Add(row);
             }
             if (!comp) { Hint(to, "소리 크기와 상관없이 정한 음량으로 줄입니다. 30이면 원래 볼륨의 30%가 됩니다."); return; }
-            Hint(to, "줄이는 비율: 클수록 많이 줄입니다. 4면 기준을 넘은 만큼을 4:1, 즉 1/4로 줄입니다. 10보다 크면 기준을 절대 넘지 않게 합니다.");
+            Hint(to, "줄이는 비율: 4:1이면 기준을 넘은 만큼을 1/4로 줄입니다. 10보다 크면 ∞(무한), 기준을 넘지 않습니다.");
             Hint(to, "최소 볼륨: 볼륨을 이 아래로 내리지 않기. 원래 음량의 %이고, 0이면 제한이 없습니다.");
         }
 
@@ -186,8 +186,8 @@ namespace SoundBalancer
         {
             Title("소리 크기 맞추기", "앱마다 다른 소리 크기를 비슷하게 맞춥니다. 말소리와 상관없이 늘 작동합니다.", false);
             var box = Card("앱마다 목표 크기에 맞추기", () => AddTargets(false));
-            int[] widths = { 150, 0, 58, 112, 46, 22 };
-            Heads(box, widths, "앱", "목표 크기 (" + E.LevelUnit() + ")", "", "다시 키우는 속도", "사용", "");
+            int[] widths = { 136, 0, 58, 104, 104, 46, 22 };
+            Heads(box, widths, "앱", "목표 크기 (" + E.LevelUnit() + ")", "", "줄이는 속도", "다시 키우는 속도", "사용", "");
             foreach (var t in Listed(false).Concat(new[] { S.DefaultTarget }))
             {
                 var app = t;
@@ -196,15 +196,14 @@ namespace SoundBalancer
                 var line = TableLine(box, widths);
                 line.Put(NameCell(row, app.Name, name));
                 Level(line, row, name + " 목표 크기", app.AgcTarget, v => app.AgcTarget = v);
-                var speed = line.Put(new HBox(Theme.Bg));
-                speed.Left(Box(name + " 다시 키우는 속도", app.AgcReleaseMs, AppInfo.MinReleaseMs, AppInfo.MaxReleaseMs, 100, v => app.AgcReleaseMs = (int)v, 5));
-                speed.Left(Small("ms"), Ui.P(4, 0, 0, 0));
+                Speed(line, name + " 줄이는 속도", app.AgcAttackMs, 50, v => app.AgcAttackMs = v);
+                Speed(line, name + " 다시 키우는 속도", app.AgcReleaseMs, 100, v => app.AgcReleaseMs = v);
                 Ends(line, name, app.AgcOn, on => app.AgcOn = on, app.Name == null ? (Action)null : () => Config.RemoveTarget(S, app, false));
                 row.Bar.Enabled = app.AgcOn;
                 rows.Add(row);
             }
             Hint(box, "목표 크기: 0에 가까울수록 크게 들립니다. −20 정도에서 시작해 들어 보며 맞추세요.");
-            Hint(box, "다시 키우는 속도: 작아진 소리를 4 " + E.ChangeUnit() + "쯤 다시 키우는 데 걸리는 시간입니다. 통화는 짧게(500), 음악은 길게(5000) 두면 음악의 강약이 남습니다. 0은 바로 키워서 소리가 출렁일 수 있습니다.");
+            Hint(box, "줄이는 속도, 다시 키우는 속도: 소리를 4 " + E.ChangeUnit() + "쯤 바꾸는 데 걸리는 시간입니다. 기본값은 200과 1500입니다.");
 
             box = Card("모든 앱에 함께 쓰는 값", null);
             Number(box, "이보다 작으면 쉬는 중으로 보기", S.AgcGateDb, -60, -20, 1, E.LevelUnit(), v => S.AgcGateDb = v);
@@ -214,6 +213,13 @@ namespace SoundBalancer
             most = Number(box, "전체 볼륨을 올릴 수 있는 최대량", S.AgcMasterBoostMaxDb, 0, 40, 1, E.ChangeUnit(), v => S.AgcMasterBoostMaxDb = v);
             most.Enabled = S.AgcMasterBoost;
             Hint(box, "작은 앱을 위해 전체 볼륨을 올리고 나머지 앱은 그만큼 내립니다. 프로그램을 끄면 되돌립니다.");
+        }
+
+        void Speed(Cols line, string label, int ms, double step, Action<int> set)
+        {
+            var cell = line.Put(new HBox(Theme.Bg));
+            cell.Left(Box(label, ms, AppInfo.MinReleaseMs, AppInfo.MaxReleaseMs, step, v => set((int)v), 5));
+            cell.Left(Small("ms"), Ui.P(4, 0, 0, 0));
         }
 
         // ── 왜 줄었나요? ──
@@ -367,10 +373,9 @@ namespace SoundBalancer
             return new Spin(value, lo, hi, step, v => { set(v); ScheduleSave(); }, chars) { AccessibleName = label };
         }
 
-        /// <summary>Above 10 is a limiter for the engine.</summary>
         Spin RatioBox(TargetCfg t, string name, Action changed)
         {
-            return Box(name + " 줄이는 비율", t.ActiveRatio, 1, Dsp.LimiterRatio, 0.5, v => { t.ActiveRatio = v; if (changed != null) changed(); }, 4);
+            return new RatioSpin(t.ActiveRatio, v => { t.ActiveRatio = v; ScheduleSave(); if (changed != null) changed(); }) { AccessibleName = name + " 줄이는 비율" };
         }
 
         /// <summary>A slider and a box to type in, for the same level.</summary>

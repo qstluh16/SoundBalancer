@@ -65,6 +65,24 @@ namespace SoundBalancer
             using (var pen = new Pen(enabled ? Muted : Disabled, Math.Max(1.5f, Px(1.5)))) g.DrawLines(pen, new[] { new Point(x - w, y - h), new Point(x, y + h), new Point(x + w, y - h) });
         }
 
+        /// <summary>The rounded frame of a box to type or choose in, green while it is used; fill null: what is inside stays.</summary>
+        public static void Field8(Graphics g, Control c, Color? fill, bool active)
+        {
+            var all = new Rectangle(0, 0, c.Width, c.Height);
+            using (var path = Rounded(new Rectangle(0, 0, c.Width - 1, c.Height - 1), Px(8)))
+            using (var outside = new Region(all))
+            using (var around = new SolidBrush(c.Parent != null ? c.Parent.BackColor : Surface))
+            using (var pen = new Pen(active ? Accent : c.Enabled ? BoxLine : Border, active ? 2 : 1))
+            using (var line = active ? Rounded(new Rectangle(1, 1, c.Width - 2, c.Height - 2), Px(8) - 1) : (GraphicsPath)path.Clone())
+            {
+                outside.Exclude(path);
+                g.FillRegion(around, outside);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                if (fill.HasValue) using (var b = new SolidBrush(fill.Value)) g.FillPath(b, path);
+                g.DrawPath(pen, line);
+            }
+        }
+
         public const int CardRadius = 14;
         public const string FontName = "Malgun Gothic";
         public static float Scale = 1f;
@@ -1245,24 +1263,27 @@ namespace SoundBalancer
         }
     }
 
-    /// <summary>Choice box; in dark mode its frame and arrow are drawn over Windows' light ones.</summary>
+    /// <summary>Choice box; its rounded frame and arrow are drawn over Windows' own.</summary>
     class Combo : ComboBox
     {
         protected override void WndProc(ref Message m)
         {
             base.WndProc(ref m);
-            if (m.Msg != 0x000F || !Theme.Dark) return;      // WM_PAINT
+            if (m.Msg != 0x000F) return;      // WM_PAINT
             using (var g = Graphics.FromHwnd(Handle))
-            using (var pen = new Pen(Theme.Border))
-            using (var fill = new SolidBrush(Theme.Fill))
+            using (var fill = new SolidBrush(BackColor))
             {
-                int w = SystemInformation.VerticalScrollBarWidth;
+                int w = SystemInformation.VerticalScrollBarWidth + Theme.Px(4);
                 var button = new Rectangle(Width - w - 1, 1, w, Height - 2);
                 g.FillRectangle(fill, button);
-                g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
                 Theme.Arrow(g, button, false, Enabled);
+                Theme.Field8(g, this, null, Focused || DroppedDown);
             }
         }
+
+        protected override void OnEnabledChanged(EventArgs e) { BackColor = Enabled ? Theme.Field : Theme.FieldOff; base.OnEnabledChanged(e); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
     }
 
     /// <summary>Number box that reports every committed change.</summary>
@@ -1283,16 +1304,42 @@ namespace SoundBalancer
             Width = Theme.Px(chars * 9 + 30);
             BackColor = Theme.Field;
             ForeColor = Theme.Ink;
-            if (Theme.Dark) Controls[0].Paint += (s, e) =>
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Controls[0].Paint += (s, e) =>
             {
                 var r = Controls[0].ClientRectangle;
                 var top = new Rectangle(r.X, r.Y, r.Width, r.Height / 2);
-                e.Graphics.Clear(Theme.Fill);
+                var low = new Rectangle(r.X, top.Bottom, r.Width, r.Height - top.Height);
+                var mouse = Controls[0].PointToClient(MousePosition);
+                e.Graphics.Clear(BackColor);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                foreach (var half in new[] { top, low })
+                    if (Enabled && half.Contains(mouse))
+                        using (var b = new SolidBrush(Theme.FillHover))
+                        using (var path = Theme.Rounded(new Rectangle(half.X, half.Y, half.Width - 1, half.Height - 1), Theme.Px(4))) e.Graphics.FillPath(b, path);
                 Theme.Arrow(e.Graphics, top, true, Enabled);
-                Theme.Arrow(e.Graphics, new Rectangle(r.X, top.Bottom, r.Width, r.Height - top.Height), false, Enabled);
+                Theme.Arrow(e.Graphics, low, false, Enabled);
             };
             this.onChange = onChange;
             ValueChanged += (s, e) => { if (this.onChange != null) this.onChange((double)Value); };
+        }
+
+        protected override void OnPaint(PaintEventArgs e) { Theme.Field8(e.Graphics, this, BackColor, ContainsFocus); }
+        protected override void OnEnter(EventArgs e) { base.OnEnter(e); Invalidate(); }
+        protected override void OnLeave(EventArgs e) { base.OnLeave(e); Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { BackColor = Enabled ? Theme.Field : Theme.FieldOff; base.OnEnabledChanged(e); }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Place(); }
+        protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); Place(); }
+        protected override void OnTextBoxResize(object source, EventArgs e) { }     // would put the parts back where Windows has them
+
+        /// <summary>Windows fills the whole box with the text and the arrows: keep them inside the rounded frame.</summary>
+        void Place()
+        {
+            var text = Controls.Count < 2 ? null : Controls[1] as TextBox;
+            if (text == null) return;
+            int inset = Theme.Px(3), side = Theme.Px(6), w = Theme.Px(17), h = text.PreferredHeight;
+            Controls[0].SetBounds(Width - w - inset, inset, w, Height - 2 * inset);
+            text.SetBounds(side, (Height - h) / 2, Width - w - inset - side, h);
         }
 
         public void SetValue(double v) { Value = (decimal)Math.Max((double)Minimum, Math.Min((double)Maximum, v)); }
@@ -1349,6 +1396,31 @@ namespace SoundBalancer
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             if (Focused) base.OnMouseWheel(e);   // only change the number while editing it
+        }
+    }
+
+    /// <summary>Ratio box: above 10 the engine lets nothing past the threshold, shown as ∞, one step above 10.</summary>
+    class RatioSpin : Spin
+    {
+        public RatioSpin(double ratio, Action<double> onChange) : base(ratio, 1, Dsp.LimiterRatio, 0.5, onChange, 4) { }
+
+        bool Endless { get { return Value > (decimal)Dsp.LimiterAbove; } }
+
+        protected override void UpdateEditText()
+        {
+            if (!Endless) { base.UpdateEditText(); return; }
+            ChangingText = true;        // our own text change, not typing
+            Text = "∞";
+        }
+
+        public override void UpButton()
+        {
+            if (Value >= (decimal)Dsp.LimiterAbove) Value = Maximum; else base.UpButton();
+        }
+
+        public override void DownButton()
+        {
+            if (Endless) Value = (decimal)Dsp.LimiterAbove; else base.DownButton();
         }
     }
 

@@ -360,9 +360,9 @@ namespace SoundBalancer
             stoppedByTabs = false;
             lastTick = Clock.Now;
             E.Begin();
-            E.WriteDiagnostic("START", string.Format("active={0} style={1} agc={2} release={3} mode={4} latency_ms={5} triggers=[{6}] targets=[{7}]",
+            E.WriteDiagnostic("START", string.Format("active={0} style={1} agc={2} release={3} attack={8} mode={4} latency_ms={5} triggers=[{6}] targets=[{7}]",
                 S.ActiveEnabled, S.ActiveStyle, S.AgcEnabled, S.AgcReleaseMs, S.MeasureMode, S.LatencyMs,
-                string.Join(", ", S.TriggerApps.Select(t => t.Name)), string.Join(", ", S.TargetApps.Select(t => t.Name))));
+                string.Join(", ", S.TriggerApps.Select(t => t.Name)), string.Join(", ", S.TargetApps.Select(t => t.Name)), S.DefaultTarget.AgcAttackMs));
             ShowPower();
             tickTimer.Start();
             CheckAudio();

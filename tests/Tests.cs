@@ -2273,6 +2273,32 @@ namespace SoundBalancer.Tests
                 A.Eq(back.TargetApps[0].AgcReleaseMs, 5000); A.Eq(back.TargetApps[1].AgcReleaseMs, 0); A.Eq(back.AgcReleaseMs, 1000);
                 A.Eq(Config.Sanitize(new Dictionary<string, object> { { "target_apps", new[] { "{\"name\":\"a.exe\",\"agc_release_ms\":99999}" } } }).TargetApps[0].AgcReleaseMs, 15000, "clamped");
             });
+            T("normalize: speed of turning down, per app, saved, as before at the default", () =>
+            {
+                A.Near(AudioEngine.NormDownRate(AppInfo.DefaultAttackMs), 20.0, 1e-9, "as before"); A.Eq(AppInfo.DefaultAttackMs, 200);
+                Func<int, double, double> cut = (ms, wait) =>
+                {
+                    var h = agc(s => s.DefaultTarget.AgcAttackMs = ms);
+                    FakeMeter m;
+                    var v = h.AddApp("Game.exe", 7, out m, volume: 1.0, sourceDb: -20);
+                    h.Run(5);
+                    m.SourceDb = -5; h.Run(wait);
+                    return -Db(v.V);
+                };
+                foreach (int ms in new[] { 1000, 3000, 8000 }) A.Near(cut(ms, ms / 1000.0), 4.0, 0.7, "about 4 dB in the time shown");
+                foreach (int ms in new[] { 0, 200, 3000 }) A.Near(cut(ms, 20), 15.0, 0.5, "gets there: " + ms);
+                A.Greater(cut(0, 0.2), 14.0, "0: at once"); A.Less(cut(15000, 1), 1.0, "15000: slowly");
+
+                var old = Config.Sanitize(new Dictionary<string, object> { { "target_apps", new[] { "{\"name\":\"Spotify.exe\"}" } }, { "default_target", "{\"agc_target\":-20}" } });
+                A.Eq(old.TargetApps[0].AgcAttackMs, 200, "settings from before"); A.Eq(old.DefaultTarget.AgcAttackMs, 200);
+                old.DefaultTarget.AgcAttackMs = 900; old.TargetApps[0].AgcAttackMs = 0;
+                Config.AddTarget(old, "Discord.exe", false);
+                Harness.Wipe();
+                Config.Write(old, Harness.TestKey);
+                var back = Config.Load(Harness.TestKey);
+                A.Eq(back.DefaultTarget.AgcAttackMs, 900); A.Eq(back.TargetApps[0].AgcAttackMs, 0); A.Eq(back.TargetApps[1].AgcAttackMs, 900, "a new app starts from the default row");
+                A.Eq(Config.Sanitize(new Dictionary<string, object> { { "target_apps", new[] { "{\"name\":\"a.exe\",\"agc_attack_ms\":99999}" } } }).TargetApps[0].AgcAttackMs, 15000, "clamped");
+            });
             T("normalize speed per app: each app is raised at its own", () =>
             {
                 var h = agc(s => s.AgcReleaseMs = 1500);
